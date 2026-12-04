@@ -28,7 +28,7 @@
             <span class="dot" aria-hidden="true"></span>
             <span id="portal-status-text">教务未登录</span>
           </button>
-          <button id="btn-toggle-portal" class="btn btn-secondary"><span id="portal-action-label">打开教务</span><span class="button-symbol" aria-hidden="true">↗</span></button>
+          <button type="button" id="btn-toggle-portal" class="btn btn-secondary"><span id="portal-action-label">进入教务</span><span class="button-symbol" aria-hidden="true">→</span></button>
           <button id="btn-refresh-bd" class="btn btn-secondary" title="刷新已导入课程的实时人数明细"><span class="button-symbol" aria-hidden="true">↻</span>刷新明细</button>
           <button id="btn-open-import" class="btn btn-primary"><span class="button-symbol" aria-hidden="true">+</span>导入课程</button>
         </div>
@@ -181,7 +181,7 @@
               <option value="optional">可灵活丢弃</option>
             </select>
           </label>
-          <span id="imp-search-status" class="muted" role="status">请在教务窗口登录并进入「本研一体化选课」。</span>
+          <span id="imp-search-status" class="muted" role="status">请先进入教务页，登录后打开「本研一体化选课」。</span>
         </div>
         <div id="imp-live-results" class="import-results"></div>
       </div>
@@ -205,7 +205,7 @@
               <option value="optional">可灵活丢弃</option>
             </select>
           </label>
-          <span id="scan-status" class="muted" role="status">请在教务窗口展开要导入的教学班。</span>
+          <span id="scan-status" class="muted" role="status">请先在教务页展开教学班，再返回课表扫描。</span>
         </div>
         <div id="imp-scan-results" class="import-results"></div>
       </div>

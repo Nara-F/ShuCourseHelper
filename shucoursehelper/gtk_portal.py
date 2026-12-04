@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from concurrent.futures import Future
+from threading import get_ident
+from typing import TypeVar
+from urllib.parse import urlsplit
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("WebKit2", "4.1")
+
+from gi.repository import Gio, GLib, Gtk, WebKit2
+
+from .shu_bridge import JS_PATCH_NAVIGATION
+
+_T = TypeVar("_T")
+
+
+class GtkPortalPane:
+    """Keep the portal and the local workspace in separate views of one GTK window."""
+
+    def __init__(self, window: Gtk.Window, portal_url: str) -> None:
+        self.visible = False
+        self._started = False
+        self._load_failed = False
+        self._gtk_thread = get_ident()
+        self._portal_url = portal_url
+
+        manager = WebKit2.UserContentManager()
+        manager.add_script(WebKit2.UserScript.new(
+            JS_PATCH_NAVIGATION,
+            WebKit2.UserContentInjectedFrames.TOP_FRAME,
+            WebKit2.UserScriptInjectionTime.START,
+            None,
+            None,
+        ))
+        self._view = WebKit2.WebView(
+            web_context=WebKit2.WebContext.new_ephemeral(),
+            user_content_manager=manager,
+        )
+        self._view.connect("decide-policy", self._keep_navigation_in_pane)
+        self._view.connect("load-changed", self._on_load_changed)
+        self._view.connect("load-failed", self._on_load_failed)
+        self._view.connect("web-process-terminated", self._on_web_process_terminated)
+
+        self._back = Gtk.Button(label="返回课表")
+        self._back.connect("clicked", lambda _button: self.hide())
+        reload_button = Gtk.Button(label="重新加载")
+        reload_button.connect("clicked", lambda _button: self.reload())
+        self._load_status = Gtk.Label()
+        toolbar = Gtk.Box(spacing=10)
+        toolbar.set_border_width(8)
+        toolbar.pack_start(self._back, False, False, 0)
+        toolbar.pack_start(Gtk.Label(label="上海大学教务"), False, False, 0)
+        toolbar.pack_end(reload_button, False, False, 0)
+        toolbar.pack_end(self._load_status, False, False, 0)
+
+        portal = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        portal.pack_start(toolbar, False, False, 0)
+        portal.pack_start(Gtk.Separator(), False, False, 0)
+        portal.pack_start(self._view, True, True, 0)
+
+        # pywebview creates its local scroller before the synchronous before_show hook.
+        workspace = window.get_child()
+        self._workspace_view = workspace.get_child()
+        window.remove(workspace)
+        self._stack = Gtk.Stack()
+        self._stack.add_named(workspace, "workspace")
+        self._stack.add_named(portal, "portal")
+        window.add(self._stack)
+        self._stack.show_all()
+        self._stack.set_visible_child_name("workspace")
+
+    def show(self) -> None:
+        def reveal() -> None:
+            if self.visible:
+                return
+            if not self._started:
+                self._view.load_uri(self._portal_url)
+                self._started = True
+            self._stack.set_visible_child_name("portal")
+            self.visible = True
+            self._back.grab_focus()
+
+        self._on_gtk(reveal)
+
+    def hide(self) -> None:
+        def reveal_workspace() -> None:
+            if self.visible:
+                self._stack.set_visible_child_name("workspace")
+                self.visible = False
+                self._workspace_view.grab_focus()
+
+        self._on_gtk(reveal_workspace)
+
+    def reload(self) -> None:
+        self._on_gtk(self._view.reload)
+
+    def evaluate_js(self, script: str) -> object:
+        if get_ident() == self._gtk_thread:
+            raise RuntimeError("教务脚本需要在后台执行")
+        if not self._started:
+            raise RuntimeError("请先进入教务页")
+
+        result: Future[object] = Future()
+        cancellable = Gio.Cancellable()
+
+        def finish(view: WebKit2.WebView, pending: Gio.AsyncResult) -> None:
+            try:
+                value = view.evaluate_javascript_finish(pending)
+                if value.is_undefined() or value.is_null():
+                    result.set_result(None)
+                elif value.is_string():
+                    result.set_result(value.to_string())
+                else:
+                    result.set_result(json.loads(value.to_json(0)))
+            except Exception as exc:
+                result.set_exception(exc)
+
+        try:
+            self._on_gtk(lambda: self._view.evaluate_javascript(script, -1, None, None, cancellable, finish))
+            return result.result(timeout=5)
+        except TimeoutError:
+            cancellable.cancel()
+            raise TimeoutError("教务页响应超时，请尝试重新加载") from None
+
+    def _on_gtk(self, action: Callable[[], _T]) -> _T:
+        if get_ident() == self._gtk_thread:
+            return action()
+
+        result: Future[_T] = Future()
+
+        def dispatch() -> bool:
+            if result.set_running_or_notify_cancel():
+                try:
+                    result.set_result(action())
+                except Exception as exc:
+                    result.set_exception(exc)
+            return GLib.SOURCE_REMOVE
+
+        GLib.idle_add(dispatch)
+        try:
+            return result.result(timeout=5)
+        except TimeoutError:
+            result.cancel()
+            raise TimeoutError("教务界面响应超时") from None
+
+    @staticmethod
+    def _keep_navigation_in_pane(view: WebKit2.WebView, decision: WebKit2.PolicyDecision, kind: WebKit2.PolicyDecisionType) -> bool:
+        if kind != WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
+            return False
+        request = decision.get_navigation_action().get_request()
+        decision.ignore()
+        if urlsplit(request.get_uri()).scheme in {"http", "https"}:
+            view.load_request(request)
+        return True
+
+    def _on_load_changed(self, _view: WebKit2.WebView, event: WebKit2.LoadEvent) -> None:
+        if event == WebKit2.LoadEvent.STARTED:
+            self._load_failed = False
+            self._load_status.set_text("正在加载教务…")
+        elif event == WebKit2.LoadEvent.FINISHED and not self._load_failed:
+            self._load_status.set_text("")
+
+    def _on_load_failed(self, _view: WebKit2.WebView, _event: WebKit2.LoadEvent, _uri: str, _error: GLib.Error) -> bool:
+        self._load_failed = True
+        self._load_status.set_text("教务加载失败，可重新加载")
+        return False
+
+    def _on_web_process_terminated(self, _view: WebKit2.WebView, _reason: WebKit2.WebProcessTerminationReason) -> None:
+        self._load_failed = True
+        self._load_status.set_text("教务页已停止，可重新加载")

@@ -142,22 +142,15 @@ def _wrap_async_job(job_id: str, async_body_js: str) -> str:
 
 class ShuPortalBridge:
     """
-    Bridge executing same-origin requests inside the embedded SHU pywebview window.
-    Uses a sync-polled job queue so async fetch() works reliably across Linux WebKitGTK,
-    Windows WebView2, and macOS WKWebView without relying on Promise-returning evaluate_js.
+    Execute same-origin requests in the embedded SHU view.
+    Poll page-local jobs from Python to retrieve the results of async fetch calls.
     """
 
-    def __init__(self, portal_window: Any) -> None:
-        self.portal_window = portal_window
-
-    def patch_navigation(self) -> None:
-        try:
-            self.portal_window.evaluate_js(JS_PATCH_NAVIGATION)
-        except Exception:
-            pass
+    def __init__(self, portal: Any) -> None:
+        self.portal = portal
 
     def _eval_json(self, js_code: str) -> dict[str, Any]:
-        raw = self.portal_window.evaluate_js(js_code)
+        raw = self.portal.evaluate_js(js_code)
         if raw is None:
             return {}
         if isinstance(raw, dict):
@@ -168,7 +161,7 @@ class ShuPortalBridge:
 
     def _run_async_job(self, async_body_js: str, timeout_sec: float = 30.0) -> dict[str, Any]:
         job_id = f"job_{uuid.uuid4().hex[:12]}"
-        self.portal_window.evaluate_js(_wrap_async_job(job_id, async_body_js))
+        self.portal.evaluate_js(_wrap_async_job(job_id, async_body_js))
 
         poll_js = f"""
         (function() {{
@@ -194,10 +187,9 @@ class ShuPortalBridge:
 
     def get_status(self) -> dict[str, Any]:
         try:
-            self.patch_navigation()
             data = self._eval_json(JS_CHECK_STATUS)
             return {
-                "connected": True,
+                "connected": bool(data.get("url") and data["url"] != "about:blank"),
                 "ready": bool(data.get("ready")),
                 **data,
             }
@@ -208,14 +200,8 @@ class ShuPortalBridge:
                 "error": str(exc),
             }
 
-    def navigate_to_portal(self) -> None:
-        self.portal_window.load_url(SHU_PORTAL_URL)
-
     def reload_portal(self) -> None:
-        try:
-            self.portal_window.evaluate_js("location.reload();")
-        except Exception:
-            pass
+        self.portal.reload()
 
     def scan_visible_page(self) -> list[dict[str, Any]]:
         res = self._eval_json(JS_SCAN_VISIBLE_PAGE)
@@ -227,7 +213,7 @@ class ShuPortalBridge:
         const xqm = (document.getElementById('xkxqm') || {{}}).value || '';
         const gnmkdm = new URLSearchParams(location.search).get('gnmkdm')
           || (document.getElementById('gnmkdmKey') || {{}}).value || 'N253512';
-        if (!xnm || !xqm) throw new Error('请先在教务窗口进入“本研一体化选课”页面');
+        if (!xnm || !xqm) throw new Error('请先在教务页进入“本研一体化选课”页面');
 
         const url = '/jwglxt/xkgl/common_cxJxbrsmxIndex.html?time=' + Date.now()
           + '&gnmkdm=' + encodeURIComponent(gnmkdm);
@@ -304,7 +290,7 @@ class ShuPortalBridge:
         const xqm = val('xkxqm');
         const xkkz_id = val('xkkz_id');
         if (!xnm || !xqm || !xkkz_id) {{
-          throw new Error('请先在教务窗口登录并进入“本研一体化选课”页面');
+          throw new Error('请先在教务页登录并进入“本研一体化选课”页面');
         }}
         const gnmkdm = new URLSearchParams(location.search).get('gnmkdm') || val('gnmkdmKey') || 'N253512';
         const kw = {json.dumps(keyword.strip())};
@@ -459,7 +445,7 @@ class ShuPortalBridge:
         const val = (id) => ((document.getElementById(id) || {}).value || '');
         const xnm = val('xkxnm');
         const xqm = val('xkxqm');
-        if (!xnm || !xqm) throw new Error('请先在教务窗口进入“本研一体化选课”页面');
+        if (!xnm || !xqm) throw new Error('请先在教务页进入“本研一体化选课”页面');
         const gnmkdm = new URLSearchParams(location.search).get('gnmkdm') || val('gnmkdmKey') || 'N253512';
 
         const params = new URLSearchParams({
@@ -540,7 +526,7 @@ class ShuPortalBridge:
         const xnm = val('xkxnm');
         const xqm = val('xkxqm');
         const gnmkdm = new URLSearchParams(location.search).get('gnmkdm') || val('gnmkdmKey') || 'N253512';
-        if (!xnm || !xqm) throw new Error('请先在教务窗口进入“本研一体化选课”页面');
+        if (!xnm || !xqm) throw new Error('请先在教务页进入“本研一体化选课”页面');
 
         const params = new URLSearchParams({{
           kch_id: {json.dumps(kch_id)},
@@ -590,7 +576,7 @@ class ShuPortalBridge:
         const xnm = val('xkxnm');
         const xqm = val('xkxqm');
         const gnmkdm = new URLSearchParams(location.search).get('gnmkdm') || val('gnmkdmKey') || 'N253512';
-        if (!xnm || !xqm) throw new Error('请先在教务窗口进入“本研一体化选课”页面');
+        if (!xnm || !xqm) throw new Error('请先在教务页进入“本研一体化选课”页面');
 
         const rlkz = val('rlkz');
         const cdrlkz = val('cdrlkz');

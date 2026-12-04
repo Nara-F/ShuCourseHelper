@@ -214,19 +214,22 @@ def build_demo_courses() -> list[CourseClass]:
 class HelperAPI:
     """pywebview JS-Python API exposed to the main GUI window."""
 
-    def __init__(self, storage: CourseStorage, portal_window: Any | None = None) -> None:
+    def __init__(self, storage: CourseStorage, portal: Any | None = None) -> None:
         self.storage = storage
-        self.portal_window = portal_window
-        self.bridge = ShuPortalBridge(portal_window) if portal_window is not None else None
+        self.portal = portal
+        self.bridge = ShuPortalBridge(portal) if portal is not None else None
         self._busy_lock = threading.Lock()
         self._apply_preview: tuple[str, dict[str, list[tuple[str, str, bool]]]] | None = None
-        self._portal_visible = False
 
-    def attach_portal_window(self, portal_window: Any) -> None:
+    def attach_portal(self, portal: Any) -> None:
         with self._busy_lock:
-            self.portal_window = portal_window
-            self.bridge = ShuPortalBridge(portal_window)
+            self.portal = portal
+            self.bridge = ShuPortalBridge(portal)
             self._apply_preview = None
+
+    @property
+    def _portal_visible(self) -> bool:
+        return self.portal is not None and self.portal.visible
 
     # -------------------------
     # Mode & Settings
@@ -253,25 +256,24 @@ class HelperAPI:
         return self.get_app_state()
 
     # -------------------------
-    # Portal Window Controls
+    # Embedded Portal Controls
     # -------------------------
     def show_portal_window(self) -> dict[str, Any]:
-        if not self.portal_window:
-            return {"ok": False, "error": "教务 WebView 窗口未初始化"}
-        try:
-            self.portal_window.show()
-            self._portal_visible = True
-            return {"ok": True, "portal_visible": True}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        return self._set_portal_visible(True)
 
     def hide_portal_window(self) -> dict[str, Any]:
-        if not self.portal_window:
-            return {"ok": False, "error": "教务 WebView 窗口未初始化"}
+        return self._set_portal_visible(False)
+
+    def _set_portal_visible(self, visible: bool) -> dict[str, Any]:
+        portal = self.portal
+        if portal is None:
+            return {"ok": False, "error": "教务页尚未就绪"}
         try:
-            self.portal_window.hide()
-            self._portal_visible = False
-            return {"ok": True, "portal_visible": False}
+            if visible:
+                portal.show()
+            else:
+                portal.hide()
+            return {"ok": True, "portal_visible": portal.visible}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -280,16 +282,19 @@ class HelperAPI:
 
     def get_portal_status(self) -> dict[str, Any]:
         if not self.bridge:
-            return {"connected": False, "ready": False, "error": "教务窗口未启动"}
+            return {"connected": False, "ready": False, "error": "教务页尚未就绪"}
         status = self.bridge.get_status()
         status["portal_visible"] = self._portal_visible
         return status
 
     def reload_portal(self) -> dict[str, Any]:
         if not self.bridge:
-            return {"ok": False, "error": "教务窗口未启动"}
-        self.bridge.reload_portal()
-        return {"ok": True}
+            return {"ok": False, "error": "教务页未启动"}
+        try:
+            self.bridge.reload_portal()
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     # -------------------------
     # Live Read-Only Crawling & Assisted Import
@@ -301,7 +306,7 @@ class HelperAPI:
         delay_ms: int = 350,
     ) -> dict[str, Any]:
         if not self.bridge:
-            return {"ok": False, "error": "教务窗口未就绪"}
+            return {"ok": False, "error": "教务页尚未就绪"}
         try:
             res = self.bridge.search_courses(keyword, max_courses=8)
             raw_classes = res.get("classes") or []
@@ -339,7 +344,7 @@ class HelperAPI:
 
     def scan_portal_page(self, fetch_breakdowns: bool = True, delay_ms: int = 350) -> dict[str, Any]:
         if not self.bridge:
-            return {"ok": False, "error": "教务窗口未就绪"}
+            return {"ok": False, "error": "教务页未就绪"}
         try:
             raw_classes = self.bridge.scan_visible_page()
             delay_s = max(0.2, min(3.0, (delay_ms or 350) / 1000.0))
@@ -369,7 +374,7 @@ class HelperAPI:
 
     def fetch_live_selected(self) -> dict[str, Any]:
         if not self.bridge:
-            return {"ok": False, "error": "教务窗口未就绪", "selected": []}
+            return {"ok": False, "error": "教务页未就绪", "selected": []}
         try:
             selected = self.bridge.fetch_selected_courses()
             return {"ok": True, "selected": selected}
@@ -378,7 +383,7 @@ class HelperAPI:
 
     def refresh_pool_breakdowns(self, delay_ms: int = 380) -> dict[str, Any]:
         if not self.bridge:
-            return {"ok": False, "error": "教务窗口未就绪"}
+            return {"ok": False, "error": "教务页未就绪"}
         courses = self.storage.list_courses()
         delay_s = max(0.2, min(3.0, (delay_ms or 380) / 1000.0))
         updated = 0
@@ -523,7 +528,7 @@ class HelperAPI:
 
     def preview_apply_arrangement(self, jxb_ids: list[str]) -> dict[str, Any]:
         if not self.bridge:
-            return {"ok": False, "error": "教务窗口未就绪"}
+            return {"ok": False, "error": "教务页未就绪"}
         if not self._busy_lock.acquire(blocking=False):
             return {"ok": False, "error": "已有选退课任务正在执行，请等待完成"}
 
@@ -549,7 +554,7 @@ class HelperAPI:
         3. Wait briefly, refresh do_jxb_id for each target class, then enroll serially in priority order.
         """
         if not self.bridge:
-            return {"ok": False, "error": "教务窗口未就绪"}
+            return {"ok": False, "error": "教务页未就绪"}
         if not self._busy_lock.acquire(blocking=False):
             return {"ok": False, "error": "已有选退课任务正在执行，请等待完成"}
 
@@ -662,7 +667,7 @@ class HelperAPI:
                 final_selected = self.bridge.fetch_selected_courses()
             except Exception:
                 pass
-            self.bridge.reload_portal()
+            self.reload_portal()
 
             return {
                 "ok": (drop_failures == 0 and enroll_failures == 0),

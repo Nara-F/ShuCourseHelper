@@ -5,8 +5,6 @@
 
   const appState = {
     mode: 'round1', // round1 | round2
-    portalVisible: false,
-    portalReady: false,
     courses: [],
     arrangements: [],
     previewRank: null, // null = show all pre-imported courses
@@ -72,7 +70,6 @@
     if (!st) return;
     const preview = appState.arrangements.find((arr) => arr.rank === appState.previewRank);
     appState.mode = st.mode || 'round1';
-    appState.portalVisible = Boolean(st.portal_visible);
     appState.courses = st.courses || [];
     appState.arrangements = st.arrangements || [];
 
@@ -89,7 +86,6 @@
     }
 
     renderModeUI();
-    renderPortalButton();
     renderTimetable();
     renderSidebar();
   }
@@ -126,21 +122,9 @@
     document.getElementById(button.getAttribute('aria-controls')).classList.toggle('active', selected);
   }
 
-  function renderPortalButton() {
-    document.getElementById('portal-action-label').textContent = appState.portalVisible ? '隐藏教务' : '打开教务';
-  }
-
-  window.onPortalVisibilityChanged = (visible) => {
-    appState.portalVisible = Boolean(visible);
-    renderPortalButton();
-  };
-
   async function refreshPortalStatus(silent = true) {
     try {
       const st = await api().get_portal_status();
-      appState.portalReady = Boolean(st.ready);
-      appState.portalVisible = Boolean(st.portal_visible);
-      renderPortalButton();
 
       const pill = document.getElementById('portal-status-pill');
       const txt = document.getElementById('portal-status-text');
@@ -150,7 +134,7 @@
         txt.textContent = termStr ? `已就绪 · ${termStr}` : '教务选课页已就绪';
       } else if (st.connected && st.url && st.url.includes('jwxt.shu.edu.cn')) {
         pill.className = 'status-pill warn';
-        txt.textContent = '已打开教务（请进入选课页）';
+        txt.textContent = '请进入教务选课页';
       } else {
         pill.className = 'status-pill offline';
         txt.textContent = '教务未登录';
@@ -788,7 +772,7 @@
     closeButtons.forEach((button) => { button.disabled = true; });
     delay.disabled = true;
     document.getElementById('btn-confirm-apply').disabled = true;
-    body.innerHTML = `<div class="empty-state" role="status">正在依次退课和选课。请保持教务窗口开启，等待结果。</div>`;
+    body.innerHTML = `<div class="empty-state" role="status">正在依次退课和选课。请保持应用开启，等待结果。</div>`;
     body.focus();
 
     try {
@@ -907,12 +891,11 @@
     // Topbar actions
     document.getElementById('portal-status-pill').addEventListener('click', () => refreshPortalStatus(false));
     document.getElementById('btn-toggle-portal').addEventListener('click', async () => {
-      const res = await api().toggle_portal_window();
-      if (res.ok) {
-        appState.portalVisible = Boolean(res.portal_visible);
-        renderPortalButton();
-      } else {
-        toast(res.error || '切换教务窗口失败', 'err');
+      try {
+        const res = await api().show_portal_window();
+        if (!res.ok) toast(res.error || '无法进入教务页', 'err');
+      } catch (err) {
+        toast(`无法进入教务页。${err.message}`, 'err');
       }
     });
 
@@ -1061,7 +1044,7 @@
       const statusEl = document.getElementById('scan-status');
       const btn = document.getElementById('btn-do-page-scan');
       btn.disabled = true;
-      statusEl.textContent = '正在扫描教务窗口中已展开的教学班...';
+      statusEl.textContent = '正在扫描教务页中已展开的教学班...';
       try {
         const res = await api().scan_portal_page(fetchBd, 350);
         if (!res.ok) {

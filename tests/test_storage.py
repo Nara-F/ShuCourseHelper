@@ -55,6 +55,42 @@ def test_storage_and_round2_mode(tmp_path: Path):
     assert len(r2["courses"]) == 6
 
 
+def test_embedded_portal_can_reopen_after_native_back(tmp_path: Path):
+    class PortalPane:
+        visible = False
+        fail_show = False
+
+        def show(self):
+            if self.fail_show:
+                raise RuntimeError("Portal pane could not be shown")
+            self.visible = True
+
+        def hide(self):
+            self.visible = False
+
+        def evaluate_js(self, _script):
+            return "{}"
+
+    portal = PortalPane()
+    api = HelperAPI(storage=CourseStorage(tmp_path / "portal.sqlite3"), portal=portal)
+
+    assert api.get_app_state()["portal_visible"] is False
+    portal.fail_show = True
+    assert api.toggle_portal_window() == {"ok": False, "error": "Portal pane could not be shown"}
+    assert api.get_app_state()["portal_visible"] is False
+
+    portal.fail_show = False
+    assert api.toggle_portal_window() == {"ok": True, "portal_visible": True}
+    assert api.get_portal_status()["portal_visible"] is True
+
+    # The native back button switches the pane without calling a pywebview API method.
+    portal.hide()
+    assert api.get_app_state()["portal_visible"] is False
+    assert api.get_portal_status()["portal_visible"] is False
+    assert api.toggle_portal_window() == {"ok": True, "portal_visible": True}
+    assert api.toggle_portal_window() == {"ok": True, "portal_visible": False}
+
+
 def test_one_click_apply_diff_and_retry(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("shucoursehelper.api.time.sleep", lambda _: None)
     storage = CourseStorage(tmp_path / "apply.sqlite3")

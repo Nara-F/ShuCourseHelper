@@ -300,7 +300,7 @@ class ShuPortalBridge:
         keyword: str,
         max_courses: int = 8,
         *,
-        schedule_filter: dict[str, int] | None = None,
+        schedule_filter: dict[str, int | bool] | None = None,
         search_offset: int = 1,
         exact_course: str = "",
     ) -> dict[str, Any]:
@@ -423,17 +423,23 @@ class ShuPortalBridge:
         const clampPeriod = (period) => Math.max(1, Math.min(13, period));
         const matchesSchedule = (schedule) => {{
           if (!scheduleFilter) return true;
-          const {{ day, start_period, end_period, period_count }} = scheduleFilter;
+          const {{ day, start_period, end_period, period_count, exclude_early_morning }} = scheduleFilter;
+          const hasTimeTarget = Boolean(day || start_period || end_period || period_count);
+          let matchedTarget = !hasTimeTarget;
           for (const match of schedule.matchAll(schedulePattern)) {{
-            if (day && weekdays[match[1]] !== day) continue;
             const a = Number(match[2]);
             const b = Number(match[3] || match[2]);
             const slotStart = clampPeriod(Math.min(a, b));
             const slotEnd = clampPeriod(Math.max(a, b));
+            if (exclude_early_morning && slotStart <= 2) return false;
+            if (matchedTarget) continue;
+            if (day && weekdays[match[1]] !== day) continue;
             if (period_count && slotEnd - slotStart + 1 !== period_count) continue;
-            if (!start_period || (slotStart <= end_period && slotEnd >= start_period)) return true;
+            if (!start_period || (slotStart <= end_period && slotEnd >= start_period)) {{
+              matchedTarget = true;
+            }}
           }}
-          return false;
+          return matchedTarget;
         }};
 
         async function loadClasses(cm) {{

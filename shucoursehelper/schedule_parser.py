@@ -106,6 +106,31 @@ def parse_schedule(schedule_text: str | None) -> list[TimeSlot]:
     return slots
 
 
+def has_early_morning(schedule: str | Iterable[TimeSlot] | None) -> bool:
+    """Return True if any scheduled slot overlaps morning periods 1-2 ('早八')."""
+    if schedule is None:
+        return False
+    slots = parse_schedule(schedule) if isinstance(schedule, str) else schedule
+    return any(slot.start_period <= 2 and slot.end_period >= 1 for slot in slots)
+
+
+def slot_overlap_units(a: TimeSlot, b: TimeSlot) -> int:
+    """Return overlapping (periods * weeks) count between two TimeSlots, or 0 if disjoint."""
+    if a.day != b.day:
+        return 0
+    start_p = max(a.start_period, b.start_period)
+    end_p = min(a.end_period, b.end_period)
+    if start_p > end_p:
+        return 0
+    if a.weeks and b.weeks:
+        week_count = len(set(a.weeks).intersection(b.weeks))
+        if week_count == 0:
+            return 0
+    else:
+        week_count = 16
+    return (end_p - start_p + 1) * week_count
+
+
 def slots_conflict(slots_a: Iterable[TimeSlot], slots_b: Iterable[TimeSlot]) -> bool:
     """Return True if any TimeSlot in slots_a overlaps with any TimeSlot in slots_b."""
     list_b = list(slots_b)

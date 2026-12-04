@@ -1,0 +1,350 @@
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from shucoursehelper.api import HelperAPI
+from shucoursehelper.models import Breakdown, CourseClass
+from shucoursehelper.schedule_parser import parse_schedule
+from shucoursehelper.storage import CourseStorage
+
+APP_JS = Path(__file__).resolve().parents[1] / "shucoursehelper" / "web" / "app.js"
+
+_NODE_HARNESS = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+function makeElement(id = '') {
+  return {
+    id,
+    value: '',
+    checked: false,
+    disabled: false,
+    indeterminate: false,
+    open: false,
+    textContent: '',
+    innerHTML: '',
+    dataset: {},
+    style: {},
+    parentElement: { focus() {} },
+    classList: {
+      _set: new Set(),
+      add(...cls) { cls.forEach((c) => this._set.add(c)); },
+      remove(...cls) { cls.forEach((c) => this._set.delete(c)); },
+      toggle(c, force) {
+        const on = force === undefined ? !this._set.has(c) : Boolean(force);
+        if (on) this._set.add(c);
+        else this._set.delete(c);
+        return on;
+      },
+      contains(c) { return this._set.has(c); },
+    },
+    setAttribute() {},
+    removeAttribute() {},
+    getAttribute() { return ''; },
+    addEventListener() {},
+    insertAdjacentHTML(_pos, html) { this.innerHTML += html; },
+    querySelector() { return makeElement(); },
+    querySelectorAll() { return []; },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    focus() {},
+    add() {},
+    matches() { return false; },
+    closest() { return null; },
+    contains() { return false; },
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeElement(id));
+  return elements.get(id);
+};
+
+const sandbox = {
+  console,
+  setTimeout: () => 0,
+  setInterval: () => 0,
+  FormData: class {},
+  Option: class { constructor(t, v) { this.text = t; this.value = v; } },
+  HTMLElement: { prototype: { popover: true } },
+  HTMLDialogElement: { prototype: { closedBy: 'any' } },
+  document: {
+    activeElement: null,
+    body: makeElement('body'),
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => makeElement(),
+  },
+  window: {
+    __SHU_TEST_HOOKS__: true,
+    addEventListener() {},
+  },
+};
+sandbox.globalThis = sandbox.window;
+vm.runInNewContext(fs.readFileSync(payload.appJsPath, 'utf8'), sandbox);
+
+const hooks = sandbox.window.__SHU_TEST_HOOKS__;
+hooks.applyAppState(payload.state);
+
+// 1) Test candidate conflict & early-8AM rendering + divider + ascending conflict order
+getEl('imp-exclude-early8').checked = payload.excludeEarly;
+getEl('imp-reduce-conflict').checked = payload.reduceConflict;
+hooks.appState.liveCandidates = payload.candidates;
+const renderStats = hooks.renderLiveSearchCandidates({ preserveSelection: false });
+const liveHtml = getEl('imp-live-results').innerHTML;
+const rowIds = [...liveHtml.matchAll(/<tr[^>]*data-jxb="([^"]+)"/g)].map((m) => m[1]);
+const hasDivider = liveHtml.includes('imp-conflict-divider');
+const dividerPos = liveHtml.indexOf('imp-conflict-divider');
+const beforeDividerIds = dividerPos >= 0
+  ? [...liveHtml.slice(0, dividerPos).matchAll(/<tr[^>]*data-jxb="([^"]+)"/g)].map((m) => m[1])
+  : rowIds;
+const afterDividerIds = dividerPos >= 0
+  ? [...liveHtml.slice(dividerPos).matchAll(/<tr[^>]*data-jxb="([^"]+)"/g)].map((m) => m[1])
+  : [];
+
+// 2) Test multi-arrangement diff across payload.compareRanks
+let diffResult = null;
+let ttDiff = null;
+if (payload.compareRanks && payload.compareRanks.length >= 2) {
+  hooks.appState.compareRanks = payload.compareRanks;
+  hooks.appState.diffBaseRank = payload.baseRank || payload.compareRanks[0];
+  hooks.appState.diffOnlyChanges = Boolean(payload.diffOnlyChanges);
+  hooks.appState.diffPreviewActive = true;
+  hooks.renderArrDiffModal();
+  const selected = hooks.appState.arrangements.filter((a) => payload.compareRanks.includes(a.rank));
+  const base = selected.find((a) => a.rank === hooks.appState.diffBaseRank) || selected[0];
+  const diff = hooks.buildMultiArrangementDiff(selected, base);
+  diffResult = {
+    commonCount: diff.commonCount,
+    swapCount: diff.swapCount,
+    presenceCount: diff.presenceCount,
+    earlyCounts: Object.fromEntries(diff.earlyCounts),
+    groupKinds: diff.groups.map((g) => [g.key, g.kind]),
+    modalHtml: getEl('arr-diff-body').innerHTML,
+    summaryText: getEl('arr-diff-summary').textContent,
+  };
+  const ctx = hooks.buildTimetableDiffContext();
+  ttDiff = {
+    commonCount: ctx.commonCount,
+    diffCount: ctx.diffCount,
+    roles: Object.fromEntries([...ctx.metaByJxb.entries()].map(([k, v]) => [k, v.role])),
+  };
+}
+
+process.stdout.write(JSON.stringify({
+  renderStats,
+  rowIds,
+  hasDivider,
+  beforeDividerIds,
+  afterDividerIds,
+  diffResult,
+  ttDiff,
+}));
+"""
+
+
+@pytest.fixture
+def node():
+    binary = shutil.which("node")
+    if not binary:
+        pytest.skip("Node.js required for frontend UI unit tests")
+    return binary
+
+
+def _cand(jxb_id: str, kch_id: str, schedule_text: str) -> dict:
+    return {
+        "jxb_id": jxb_id,
+        "kch_id": kch_id,
+        "kcmc": f"候选_{jxb_id}",
+        "jxbmc": f"候选_{jxb_id}-01",
+        "credits": 2.0,
+        "teacher": "测试教师",
+        "teacher_title": "讲师",
+        "schedule_text": schedule_text,
+        "campus": "宝山主区",
+        "capacity": 80,
+        "ref_enrolled": 40,
+        "slots": [s.to_dict() for s in parse_schedule(schedule_text)],
+        "probability": {"p": 0.75, "p_percent": 75.0, "tier": "plan"},
+    }
+
+
+def _run_frontend(node: str, payload: dict) -> dict:
+    completed = subprocess.run(
+        [node, "-e", _NODE_HARNESS],
+        input=json.dumps({"appJsPath": str(APP_JS), **payload}),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    return json.loads(completed.stdout)
+
+
+def test_import_search_excludes_early8_and_sorts_conflicts_below_divider(tmp_path: Path, node: str):
+    api = HelperAPI(CourseStorage(tmp_path / "ui.sqlite3"))
+    state = api.load_demo_data()["state"]
+    # Demo courses occupy:
+    # - Mon 1-2: DEMO_GBK_0001 & DEMO_AI_0001 (2 classes)
+    # - Mon 5-6: DEMO_GBK_0004 & DEMO_CO_0002 (2 classes)
+    # - Tue 3-4: DEMO_DS_0001 (1 class)
+    # - Wed 9-11: DEMO_ART_0001 (1 class, 3 periods * 16 weeks = 48 units)
+    # - Wed 5-6 (1-8周): DEMO_GBK_0004 (1 class, 2 periods * 8 weeks = 16 units)
+    candidates = [
+        _cand("C_CONF_3", "NEW1", "星期一第5-6节{1-16周}\n星期二第3-4节{1-16周}"),  # 3 conflicts (GBK_0004, CO_0002, DS_0001)
+        _cand("C_EARLY", "NEW2", "星期四第1-2节{1-16周}"),                            # early-8AM!
+        _cand("C_FREE_1", "NEW3", "星期四第5-6节{1-16周}"),                           # 0 conflicts
+        _cand("C_CONF_1_HEAVY", "NEW4", "星期三第9-11节{1-16周}"),                    # 1 conflict (48 units)
+        _cand("C_CONF_2", "NEW5", "星期一第5-6节{1-16周}"),                           # 2 conflicts (GBK_0004, CO_0002)
+        _cand("C_FREE_2", "NEW6", "星期五第7-8节{1-16周}"),                           # 0 conflicts
+        _cand("C_CONF_1_LIGHT", "NEW7", "星期三第5-6节{1-8周}"),                      # 1 conflict (16 units)
+    ]
+
+    res = _run_frontend(
+        node,
+        {
+            "state": state,
+            "candidates": candidates,
+            "excludeEarly": True,
+            "reduceConflict": True,
+        },
+    )
+
+    assert res["renderStats"] == {
+        "totalCount": 7,
+        "visibleCount": 6,
+        "hiddenEarlyCount": 1,
+        "noConflictCount": 2,
+        "conflictCount": 4,
+    }
+    assert "C_EARLY" not in res["rowIds"]
+    assert res["hasDivider"] is True
+    assert res["beforeDividerIds"] == ["C_FREE_1", "C_FREE_2"]
+    # Below the divider: 1 conflict (light -> heavy), then 2 conflicts, then 3 conflicts!
+    assert res["afterDividerIds"] == [
+        "C_CONF_1_LIGHT",
+        "C_CONF_1_HEAVY",
+        "C_CONF_2",
+        "C_CONF_3",
+    ]
+
+
+def test_multi_arrangement_diff_modal_and_timetable_roles(tmp_path: Path, node: str):
+    storage = CourseStorage(tmp_path / "diff.sqlite3")
+    # Common course included in every arrangement
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="COMMON_1",
+            kch_id="K_COMMON",
+            kcmc="公共必修课",
+            jxbmc="公共必修课-01",
+            teacher="王老师",
+            credits=3.0,
+            schedule_text="星期四第5-6节{1-16周}",
+            desire="must",
+            capacity=100,
+            breakdown=Breakdown(plan_count=50, total_real=50),
+        )
+    )
+    # Same kch_id with two sections (swap between section A and section B)
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="SWAP_A",
+            kch_id="K_SWAP",
+            kcmc="数据结构",
+            jxbmc="数据结构-01",
+            teacher="甲老师",
+            credits=4.0,
+            schedule_text="星期二第3-4节{1-16周}",
+            desire="must",
+            capacity=100,
+            breakdown=Breakdown(plan_count=100, total_real=100),
+        )
+    )
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="SWAP_B",
+            kch_id="K_SWAP",
+            kcmc="数据结构",
+            jxbmc="数据结构-02",
+            teacher="乙老师",
+            credits=4.0,
+            schedule_text="星期一第1-2节{1-16周}",
+            desire="must",
+            capacity=80,
+            breakdown=Breakdown(plan_count=100, total_real=100),
+        )
+    )
+    # Mutually exclusive electives causing presence diff across plans
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="ELEC_1",
+            kch_id="K_ELEC1",
+            kcmc="电影赏析",
+            jxbmc="电影赏析-01",
+            teacher="林老师",
+            credits=2.0,
+            schedule_text="星期五第5-6节{1-16周}",
+            desire="normal",
+            capacity=90,
+            breakdown=Breakdown(plan_count=100, total_real=100),
+        )
+    )
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="ELEC_2",
+            kch_id="K_ELEC2",
+            kcmc="音乐鉴赏",
+            jxbmc="音乐鉴赏-01",
+            teacher="周老师",
+            credits=2.0,
+            schedule_text="星期五第5-6节{1-16周}",
+            desire="normal",
+            capacity=85,
+            breakdown=Breakdown(plan_count=100, total_real=100),
+        )
+    )
+
+    api = HelperAPI(storage)
+    state = api.get_app_state()
+    assert len(state["arrangements"]) == 4
+
+    res = _run_frontend(
+        node,
+        {
+            "state": state,
+            "candidates": [],
+            "excludeEarly": False,
+            "reduceConflict": False,
+            "compareRanks": [1, 2, 3],
+            "baseRank": 1,
+        },
+    )
+
+    diff = res["diffResult"]
+    assert diff["commonCount"] == 1
+    assert diff["swapCount"] == 1
+    assert diff["presenceCount"] == 2
+    assert diff["groupKinds"] == [
+        ["kch:K_SWAP", "swap"],
+        ["kch:K_ELEC1", "presence"],
+        ["kch:K_ELEC2", "presence"],
+        ["kch:K_COMMON", "common"],
+    ]
+    assert "⇄ 换班" in diff["modalHtml"]
+    assert "+ 新增" in diff["modalHtml"]
+    assert "− 移出" in diff["modalHtml"]
+    assert "对比 3 个方案（基准 #1）" in diff["summaryText"]
+
+    tt = res["ttDiff"]
+    assert tt["commonCount"] == 1
+    assert tt["roles"]["COMMON_1"] == "common"
+    assert tt["roles"]["SWAP_A"] == "base"
+    assert tt["roles"]["SWAP_B"] == "alt"

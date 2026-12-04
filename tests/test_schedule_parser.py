@@ -1,5 +1,11 @@
 from shucoursehelper.models import CourseClass
-from shucoursehelper.schedule_parser import classes_conflict, parse_schedule, slots_conflict
+from shucoursehelper.schedule_parser import (
+    classes_conflict,
+    has_early_morning,
+    parse_schedule,
+    slot_overlap_units,
+    slots_conflict,
+)
 
 
 def test_parse_shu_multiline_schedule():
@@ -87,3 +93,22 @@ def test_both_same_course_and_time_overlap():
     assert is_conf is True
     assert "same_course" in reasons
     assert "time_overlap" in reasons
+
+
+def test_has_early_morning_detects_periods_one_and_two():
+    assert has_early_morning("星期一第1-2节{1-16周}") is True
+    assert has_early_morning("星期五第2-4节{1-16周}") is True
+    assert has_early_morning("星期二第3-4节{1-16周}\n星期四第1-2节{1-16周}") is True
+    assert has_early_morning("星期一第4-2节{1-16周}") is True
+    assert has_early_morning("星期一第3-4节{1-16周}\n星期三第5-6节{1-16周}") is False
+    assert has_early_morning("待安排") is False
+    assert has_early_morning(None) is False
+
+
+def test_slot_overlap_units_counts_period_week_product():
+    [full] = parse_schedule("星期一第1-2节{1-16周}")
+    [half] = parse_schedule("星期一第2-3节{1-8周}")
+    [other_day] = parse_schedule("星期二第1-2节{1-16周}")
+    assert slot_overlap_units(full, half) == 8  # Period 2 * 8 weeks
+    assert slot_overlap_units(full, full) == 32  # 2 periods * 16 weeks
+    assert slot_overlap_units(full, other_day) == 0

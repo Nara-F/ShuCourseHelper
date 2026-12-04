@@ -211,6 +211,8 @@ def test_search_uses_summary_schedule_and_stops_on_rate_limit(tmp_path, node):
         ({"start_period": 4, "end_period": 3}, 1),
         ({"day": True}, 1),
         ({"period_count": 14}, 1),
+        ({"exclude_early_morning": 1}, 1),
+        ({"exclude_early_morning": "yes"}, 1),
         ({}, 0),
     ],
 )
@@ -223,3 +225,30 @@ def test_live_search_rejects_invalid_filters_before_contacting_portal(tmp_path, 
     assert not result["ok"]
     assert result["error"]
     portal.evaluate_async_js.assert_not_called()
+
+
+def test_live_search_excludes_early_morning_classes_alone_and_with_day_filter(tmp_path, node):
+    classes = {f"EARLY_{i}": [_section(f"JE_{i}", "星期一第1-2节{1-16周}")] for i in range(1, 10)}
+    classes["MIXED"] = [
+        _section("EARLY_P12", "星期一第1-2节{1-16周}"),
+        _section("EARLY_P2", "星期三第2-3节{1-16周}"),
+        _section("MULTI_WITH_EARLY", "星期二第3-4节{1-16周}<br/>星期四第1-2节{1-16周}"),
+        _section("TUE_SAFE", "星期二第3-4节{1-16周}<br/>星期四第5-6节{1-16周}"),
+        _section("WED_SAFE", "星期三第5-6节{1-16周}"),
+        _section("TBD_SAFE", "待安排"),
+    ]
+    portal = _FixturePortal(node, classes)
+    api = HelperAPI(CourseStorage(tmp_path / "courses.sqlite"), portal)
+
+    # 1) Exclude early morning alone: scans past 9 pure-early courses and keeps only non-early sections
+    only_no_early = api.search_live_courses("", False, schedule_filter={"exclude_early_morning": True})
+    assert only_no_early["ok"], only_no_early
+    assert [c["kch_id"] for c in only_no_early["courses"]] == ["MIXED"]
+    assert [c["jxb_id"] for c in only_no_early["candidates"]] == ["TUE_SAFE", "WED_SAFE", "TBD_SAFE"]
+
+    # 2) Combine Tuesday filter + exclude early morning: MULTI_WITH_EARLY must still be rejected due to Thu 1-2
+    tue_no_early = api.search_live_courses(
+        "", False, schedule_filter={"day": 2, "exclude_early_morning": True}
+    )
+    assert tue_no_early["ok"], tue_no_early
+    assert [c["jxb_id"] for c in tue_no_early["candidates"]] == ["TUE_SAFE"]

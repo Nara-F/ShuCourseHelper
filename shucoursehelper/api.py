@@ -326,7 +326,7 @@ class HelperAPI:
         keyword: str,
         fetch_breakdowns: bool = True,
         delay_ms: int = 350,
-        schedule_filter: dict[str, int | None] | None = None,
+        schedule_filter: dict[str, int | bool | None] | None = None,
         search_offset: int = 1,
     ) -> dict[str, Any]:
         if not self.bridge:
@@ -353,12 +353,12 @@ class HelperAPI:
             return {"ok": False, "error": str(exc)}
 
     @staticmethod
-    def _normalize_schedule_filter(schedule_filter: dict[str, int | None] | None) -> dict[str, int]:
+    def _normalize_schedule_filter(schedule_filter: dict[str, int | bool | None] | None) -> dict[str, int | bool]:
         if schedule_filter is None:
             return {}
         if not isinstance(schedule_filter, dict):
             raise ValueError("上课时间筛选无效")
-        result = {}
+        result: dict[str, int | bool] = {}
         for key, limit in (("day", 7), ("start_period", 13), ("end_period", 13), ("period_count", 13)):
             value = schedule_filter.get(key)
             if value is not None:
@@ -371,6 +371,12 @@ class HelperAPI:
             if start > end:
                 raise ValueError("开始节次不能晚于结束节次")
             result.update(start_period=start, end_period=end)
+        exclude_early = schedule_filter.get("exclude_early_morning")
+        if exclude_early is not None:
+            if type(exclude_early) is not bool:
+                raise ValueError("排除早八筛选参数无效")
+            if exclude_early:
+                result["exclude_early_morning"] = True
         return result
 
     def _live_candidates(
@@ -481,7 +487,13 @@ class HelperAPI:
         if not self.bridge:
             return {"ok": False, "error": "教务页未就绪", "selected": []}
         try:
-            selected = self.bridge.fetch_selected_courses()
+            selected = [
+                {
+                    **item,
+                    "slots": [slot.to_dict() for slot in parse_schedule(item.get("schedule_text"))],
+                }
+                for item in self.bridge.fetch_selected_courses()
+            ]
             return {"ok": True, "selected": selected}
         except Exception as exc:
             return {"ok": False, "error": str(exc), "selected": []}

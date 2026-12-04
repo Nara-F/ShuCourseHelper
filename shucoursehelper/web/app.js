@@ -12,6 +12,10 @@
     arrangementStrategy: null,
     stableProbabilityPercent: null,
     previewRank: null, // null = show all pre-imported courses
+    compareRanks: [], // ranks selected for multi-arrangement diff
+    diffBaseRank: null,
+    diffOnlyChanges: false,
+    diffPreviewActive: false,
     activeTab: 'arrangements',
     liveCandidates: [],
     scanCandidates: [],
@@ -91,27 +95,64 @@
       return;
     }
     const preview = appState.arrangements.find((arr) => arr.rank === appState.previewRank);
+    const prevCompared = appState.compareRanks
+      .map((rank) => appState.arrangements.find((arr) => arr.rank === rank))
+      .filter(Boolean);
+    const prevDiffBase = appState.arrangements.find((arr) => arr.rank === appState.diffBaseRank);
+
     appState.mode = st.mode || 'round1';
     appState.courses = st.courses || [];
     appState.arrangements = st.arrangements || [];
     appState.arrangementStrategy = st.arrangement_strategy;
     appState.stableProbabilityPercent = st.stable_probability_percent;
 
+    const findMatchingArrangement = (target) => {
+      if (!target) return null;
+      const ids = new Set(target.jxb_ids);
+      return appState.arrangements.find((arr) => arr.jxb_ids.length === ids.size
+        && arr.jxb_ids.every((id) => ids.has(id))) || null;
+    };
+
     if (appState.mode === 'round2') {
       appState.previewRank = null;
+      appState.compareRanks = [];
+      appState.diffBaseRank = null;
+      appState.diffPreviewActive = false;
       if (appState.activeTab === 'arrangements') {
         appState.activeTab = 'pool';
       }
-    } else if (preview) {
-      const previewIds = new Set(preview.jxb_ids);
-      const matching = appState.arrangements.find((arr) => arr.jxb_ids.length === previewIds.size
-        && arr.jxb_ids.every((id) => previewIds.has(id)));
-      appState.previewRank = matching?.rank ?? null;
+      const diffModal = document.getElementById('modal-arr-diff');
+      if (diffModal?.open) diffModal.close();
+    } else {
+      if (preview) {
+        appState.previewRank = findMatchingArrangement(preview)?.rank ?? null;
+      }
+      if (prevCompared.length) {
+        const remapped = [];
+        for (const oldArr of prevCompared) {
+          const matched = findMatchingArrangement(oldArr);
+          if (matched && !remapped.includes(matched.rank)) remapped.push(matched.rank);
+        }
+        appState.compareRanks = remapped;
+        const matchedBase = findMatchingArrangement(prevDiffBase);
+        appState.diffBaseRank = matchedBase && remapped.includes(matchedBase.rank)
+          ? matchedBase.rank
+          : (remapped[0] ?? null);
+      }
+      if (appState.compareRanks.length < 2) {
+        appState.diffPreviewActive = false;
+      }
     }
 
     renderModeUI();
     renderTimetable();
     renderSidebar();
+    if (document.getElementById('modal-arr-diff')?.open) {
+      renderArrDiffModal();
+    }
+    if (document.getElementById('modal-import')?.open && appState.liveCandidates.length) {
+      renderLiveSearchCandidates({ preserveSelection: true });
+    }
   }
 
   function renderModeUI() {
@@ -178,6 +219,134 @@
     return wB.some((w) => setA.has(w));
   }
 
+  const SCHEDULE_SEGMENT_RE = /(?:星期|周)\s*([一二三四五六日天1-7])\s*第?\s*(\d{1,2})(?:\s*[-~—至]\s*(\d{1,2}))?\s*节?/g;
+
+  function hasEarlyMorning(course) {
+    if (Array.isArray(course?.slots) && course.slots.length) {
+      return course.slots.some((slot) => slot.start_period <= 2 && slot.end_period >= 1);
+    }
+    const text = String(course?.schedule_text || '');
+    for (const m of text.matchAll(SCHEDULE_SEGMENT_RE)) {
+      const a = Number(m[2]);
+      const b = Number(m[3] || m[2]);
+      if (Math.max(1, Math.min(a, b)) <= 2) return true;
+    }
+    return false;
+  }
+
+  function countEarlyMorningSlots(course) {
+    if (Array.isArray(course?.slots) && course.slots.length) {
+      return course.slots.filter((slot) => slot.start_period <= 2 && slot.end_period >= 1).length;
+    }
+    let count = 0;
+    const text = String(course?.schedule_text || '');
+    for (const m of text.matchAll(SCHEDULE_SEGMENT_RE)) {
+      const a = Number(m[2]);
+      const b = Number(m[3] || m[2]);
+      if (Math.max(1, Math.min(a, b)) <= 2) count++;
+    }
+    return count;
+  }
+
+  function slotOverlapUnits(a, b) {
+    if (!a || !b || a.day !== b.day) return 0;
+    const start = Math.max(a.start_period, b.start_period);
+    const end = Math.min(a.end_period, b.end_period);
+    if (start > end) return 0;
+    let weekCount = 16;
+    if (a.weeks?.length && b.weeks?.length) {
+      const setA = new Set(a.weeks);
+      weekCount = b.weeks.filter((w) => setA.has(w)).length;
+      if (!weekCount) return 0;
+    }
+    return (end - start + 1) * weekCount;
+  }
+
+  function analyzeCandidateConflicts(candidate, poolCourses = appState.courses) {
+    const candSlots = candidate?.slots || [];
+    let isSaved = false;
+    let hasSameKch = false;
+    let overlapUnits = 0;
+    const conflicts = [];
+
+    for (const other of poolCourses) {
+      if (other.jxb_id === candidate.jxb_id) {
+        isSaved = true;
+        continue;
+      }
+      if (candidate.kch_id && other.kch_id && candidate.kch_id === other.kch_id) {
+        hasSameKch = true;
+      }
+      let units = 0;
+      for (const sA of candSlots) {
+        for (const sB of other.slots || []) {
+          units += slotOverlapUnits(sA, sB);
+        }
+      }
+      if (units > 0) {
+        overlapUnits += units;
+        conflicts.push({
+          jxb_id: other.jxb_id,
+          jxbmc: other.jxbmc || other.kcmc,
+          kch_id: other.kch_id,
+          units,
+        });
+      }
+    }
+
+    return {
+      count: conflicts.length,
+      overlapUnits,
+      conflicts,
+      hasSameKch,
+      isSaved,
+    };
+  }
+
+  function getSelectedDiffArrangements() {
+    const byRank = new Map(appState.arrangements.map((arr) => [arr.rank, arr]));
+    return appState.compareRanks.map((rank) => byRank.get(rank)).filter(Boolean);
+  }
+
+  function getDiffBaseArrangement(selectedArrs) {
+    if (!selectedArrs.length) return null;
+    return selectedArrs.find((arr) => arr.rank === appState.diffBaseRank) || selectedArrs[0];
+  }
+
+  function buildTimetableDiffContext() {
+    if (!appState.diffPreviewActive) return null;
+    const selected = getSelectedDiffArrangements();
+    if (selected.length < 2) return null;
+    const base = getDiffBaseArrangement(selected);
+    const plansByJxb = new Map();
+    for (const arr of selected) {
+      for (const jxbId of arr.jxb_ids) {
+        if (!plansByJxb.has(jxbId)) plansByJxb.set(jxbId, []);
+        plansByJxb.get(jxbId).push(arr.rank);
+      }
+    }
+    const metaByJxb = new Map();
+    let commonCount = 0;
+    let diffCount = 0;
+    for (const [jxbId, ranks] of plansByJxb.entries()) {
+      let role = 'alt';
+      let label = ranks.map((r) => `+#${r}`).join(' ');
+      if (ranks.length === selected.length) {
+        role = 'common';
+        label = '共有';
+        commonCount++;
+      } else if (ranks.includes(base.rank)) {
+        role = 'base';
+        label = ranks.length === 1 ? `仅 #${base.rank}` : ranks.map((r) => `#${r}`).join(' ');
+        diffCount++;
+      } else {
+        diffCount++;
+      }
+      metaByJxb.set(jxbId, { ranks, role, label });
+    }
+    return { selected, base, metaByJxb, commonCount, diffCount };
+  }
+
   function groupDayEvents(events) {
     events.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
 
@@ -207,7 +376,7 @@
     return `第 ${start === end ? start : `${start}–${end}`} 节`;
   }
 
-  function renderTimetableStack(cluster, day, kchCounts) {
+  function renderTimetableStack(cluster, day, kchCounts, diffCtx = null) {
     const { start, end, events } = cluster;
     const id = `tt-stack-${day}-${start}`;
     const title = `${DAYS[day - 1]} · ${periodLabel(start, end)}`;
@@ -219,13 +388,15 @@
     }
 
     const count = `${byClass.size} 个教学班`;
-    const overlaps = events.some((ev) => ev.hasRealTimeConflict);
+    const overlaps = !diffCtx && events.some((ev) => ev.hasRealTimeConflict);
     const splitWeeks = events.some((ev) => ev.hasSplitWeekShare);
+    const hasDiffChoices = Boolean(diffCtx && byClass.size > 1);
     const first = events[0].course;
     const summary = first.kcmc || first.jxbmc;
     const list = [...byClass.values()].map((entries) => {
       const { course } = entries[0];
       const { probability } = course;
+      const diffMeta = diffCtx?.metaByJxb.get(course.jxb_id);
       const times = [...new Set(entries.map(({ start, end, slot }) =>
         [periodLabel(start, end), slot.week_label].filter(Boolean).join(' · ')))];
       return `
@@ -235,8 +406,9 @@
             <span class="mini-pill ${pBadgeClass(probability?.p)}">${pText(probability)}</span>
             <span class="tt-stack-course-meta">${esc(course.teacher || '未知教师')} · ${esc(times.join(' / '))}</span>
             <span class="tt-stack-course-tags">
+              ${diffMeta ? `<span class="mini-pill mini-diff-${esc(diffMeta.role)}">${esc(diffMeta.label)}</span>` : ''}
               <span class="desire-pill ${esc(course.desire)}">${desireLabel(course.desire)}</span>
-              ${entries.some((ev) => ev.hasRealTimeConflict) ? '<span class="mini-pill mini-conflict">重叠</span>' : ''}
+              ${!diffCtx && entries.some((ev) => ev.hasRealTimeConflict) ? '<span class="mini-pill mini-conflict">重叠</span>' : ''}
               ${entries.some((ev) => ev.hasSplitWeekShare) ? '<span class="mini-pill mini-split">错周</span>' : ''}
               ${kchCounts.get(course.kch_id) > 1 ? '<span class="mini-pill mini-same">同课号</span>' : ''}
             </span>
@@ -244,23 +416,27 @@
         </li>`;
     }).join('');
 
+    const caption = hasDiffChoices
+      ? '多方案差异对比'
+      : overlaps ? '时间重叠' : splitWeeks ? '错周上课' : '查看上课安排';
+
     return `
       <button type="button" id="${id}-trigger"
-              class="tt-card tt-stack${start === end ? ' is-short' : ''}${overlaps ? ' is-time-conflict' : ''}"
+              class="tt-card tt-stack${start === end ? ' is-short' : ''}${overlaps ? ' is-time-conflict' : ''}${hasDiffChoices ? ' is-diff-stack' : ''}"
               style="--start:${start - 1};--span:${end - start + 1};"
               ${supportsPopover ? `popovertarget="${id}"` : ''} aria-controls="${id}" aria-haspopup="dialog"
-              aria-label="${title}，${count}${overlaps ? '，时间重叠' : ''}${splitWeeks ? '，含错周' : ''}">
+              aria-label="${title}，${count}${hasDiffChoices ? '，多方案差异' : overlaps ? '，时间重叠' : ''}${splitWeeks ? '，含错周' : ''}">
         <span class="tt-stack-heading">
           ${count}<span class="tt-stack-icon" aria-hidden="true"></span>
         </span>
         <span class="tt-card-title tt-stack-summary">${esc(summary)}${byClass.size > 1 ? ' 等' : ''}</span>
-        <span class="tt-stack-caption">${overlaps ? '时间重叠' : splitWeeks ? '错周上课' : '查看上课安排'}</span>
+        <span class="tt-stack-caption">${caption}</span>
       </button>
       <dialog id="${id}" class="tt-stack-panel" ${supportsPopover ? 'popover="auto"' : ''} aria-labelledby="${id}-title">
         <div class="tt-stack-panel-heading">
           <div>
             <h3 id="${id}-title">${title}</h3>
-            <p>${count}</p>
+            <p>${count}${hasDiffChoices ? ' · 点击查看教学班详情' : ''}</p>
           </div>
           <button type="button" class="icon-btn tt-stack-close" aria-label="关闭教学班列表"
                   ${supportsPopover ? `popovertarget="${id}" popovertargetaction="hide"` : ''}>×</button>
@@ -276,15 +452,31 @@
     const activeStack = active?.closest('.tt-stack');
     const viewBadge = document.getElementById('view-indicator');
     const exitBtn = document.getElementById('btn-exit-preview');
+    const openDiffBtn = document.getElementById('btn-open-diff-modal');
 
-    const preview = appState.arrangements.find((arr) => arr.rank === appState.previewRank);
-    const visibleCourses = preview
-      ? appState.courses.filter((course) => preview.jxb_ids.includes(course.jxb_id)) : appState.courses;
-    viewBadge.textContent = preview
-      ? `预览排列 #${preview.rank} · ${preview.total_count} 门 · ${preview.total_credits} 学分 · 联合概率 ${preview.joint_percent}%`
-      : appState.mode === 'round2' ? '二轮 · 全部预导入课程' : '全部预导入课程';
-    viewBadge.classList.toggle('previewing', Boolean(preview));
-    exitBtn.classList.toggle('hidden', !preview);
+    const diffCtx = buildTimetableDiffContext();
+    const preview = diffCtx ? null : appState.arrangements.find((arr) => arr.rank === appState.previewRank);
+    const visibleCourses = diffCtx
+      ? appState.courses.filter((course) => diffCtx.metaByJxb.has(course.jxb_id))
+      : preview
+        ? appState.courses.filter((course) => preview.jxb_ids.includes(course.jxb_id))
+        : appState.courses;
+
+    if (diffCtx) {
+      const ranksText = diffCtx.selected.map((arr) => `#${arr.rank}`).join(' vs ');
+      viewBadge.textContent = `对比预览 ${ranksText} · 基准 #${diffCtx.base.rank} · 共有 ${diffCtx.commonCount} 门 · 差异 ${diffCtx.diffCount} 班`;
+    } else if (preview) {
+      viewBadge.textContent = `预览排列 #${preview.rank} · ${preview.total_count} 门 · ${preview.total_credits} 学分 · 联合概率 ${preview.joint_percent}%`;
+    } else {
+      viewBadge.textContent = appState.mode === 'round2' ? '二轮 · 全部预导入课程' : '全部预导入课程';
+    }
+    const isPreviewing = Boolean(diffCtx || preview);
+    viewBadge.classList.toggle('previewing', isPreviewing);
+    exitBtn.classList.toggle('hidden', !isPreviewing);
+    openDiffBtn.classList.toggle('hidden', !diffCtx);
+    document.querySelectorAll('.diff-legend-item').forEach((el) => {
+      el.classList.toggle('hidden', !diffCtx);
+    });
     document.getElementById('btn-clear-all').disabled = !appState.courses.length;
 
     const kchCounts = new Map();
@@ -341,7 +533,7 @@
       html += `<div class="tt-day-col${d >= 6 ? ' is-weekend' : ''}">`;
       for (const cluster of clusters) {
         if (cluster.events.length > 1) {
-          html += renderTimetableStack(cluster, d, kchCounts);
+          html += renderTimetableStack(cluster, d, kchCounts, diffCtx);
           continue;
         }
         const [ev] = cluster.events;
@@ -349,17 +541,22 @@
         const periodSpan = ev.end - ev.start + 1;
         const isSameKch = c.kch_id && kchCounts.get(c.kch_id) > 1;
         const prob = c.probability;
+        const diffMeta = diffCtx?.metaByJxb.get(c.jxb_id);
 
         const cls = [
           'tt-card',
           `desire-${esc(c.desire || 'normal')}`,
           periodSpan === 1 ? 'is-short' : '',
           isSameKch ? 'is-same-kch' : '',
+          diffMeta ? `is-diff-${esc(diffMeta.role)}` : '',
         ]
           .filter(Boolean)
           .join(' ');
 
         const badges = [];
+        if (diffMeta) {
+          badges.push(`<span class="mini-pill mini-diff-${esc(diffMeta.role)}" title="所属排列方案">${esc(diffMeta.label)}</span>`);
+        }
         badges.push(`<span class="mini-pill ${pBadgeClass(prob?.p)}" title="选上概率">${pText(prob)}</span>`);
         if (isSameKch) {
           badges.push('<span class="mini-pill mini-same" title="同课号候选">同课号</span>');
@@ -372,7 +569,7 @@
           <button type="button" class="${cls}"
                data-jxb="${esc(c.jxb_id)}"
                style="--start:${ev.start - 1};--span:${periodSpan};"
-               aria-label="${esc(c.jxbmc)}，${esc(c.teacher || '未知教师')}，${esc(ev.slot.raw)}，${esc(desireLabel(c.desire))}${isSameKch ? '，同课号候选' : ''}，选上概率${pText(prob)}"
+               aria-label="${esc(c.jxbmc)}，${esc(c.teacher || '未知教师')}，${esc(ev.slot.raw)}，${esc(desireLabel(c.desire))}${diffMeta ? `，${esc(diffMeta.label)}` : ''}${isSameKch ? '，同课号候选' : ''}，选上概率${pText(prob)}"
                title="${esc(c.jxbmc)} | ${esc(c.teacher)} | ${esc(ev.slot.raw)}">
             <span class="tt-card-title">${c.desire === 'must' ? '★ ' : ''}${esc(c.kcmc || c.jxbmc)}${esc(suffix)}</span>
             <span class="tt-card-meta">${esc(c.teacher || '未知教师')} · ${esc(ev.slot.week_label || '')}</span>
@@ -439,7 +636,438 @@
     }
   }
 
+  function renderArrCompareBar() {
+    const bar = document.getElementById('arr-compare-bar');
+    if (!bar) return;
+    if (appState.mode === 'round2' || appState.arrangements.length < 2) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      return;
+    }
+    bar.classList.remove('hidden');
+    const selected = getSelectedDiffArrangements();
+    if (selected.length === 0) {
+      bar.classList.remove('is-active');
+      const hasThree = appState.arrangements.length >= 3;
+      bar.innerHTML = `
+        <span class="arr-compare-hint">多方案 Diff 对比</span>
+        <div class="arr-compare-btns">
+          <button type="button" class="btn btn-xs btn-secondary" data-quick-diff="2">对比 #1 / #2</button>
+          ${hasThree ? '<button type="button" class="btn btn-xs btn-ghost" data-quick-diff="3">前 3 方案</button>' : ''}
+        </div>
+      `;
+      return;
+    }
+    if (selected.length === 1) {
+      bar.classList.add('is-active');
+      bar.innerHTML = `
+        <span class="arr-compare-hint">已选 <b>#${selected[0].rank}</b>，再点其他方案「+ 对比」</span>
+        <div class="arr-compare-btns">
+          <button type="button" class="btn btn-xs btn-ghost" data-clear-diff>取消</button>
+        </div>
+      `;
+      return;
+    }
+    bar.classList.add('is-active');
+    const ranksLabel = selected.map((a) => `#${a.rank}`).join('、');
+    bar.innerHTML = `
+      <span class="arr-compare-hint">对比 <b>${selected.length}</b> 个方案（${ranksLabel}）</span>
+      <div class="arr-compare-btns">
+        <button type="button" class="btn btn-xs btn-primary" data-open-diff>Diff 预览</button>
+        <button type="button" class="btn btn-xs ${appState.diffPreviewActive ? 'btn-warning' : 'btn-secondary'}" data-toggle-tt-diff aria-pressed="${appState.diffPreviewActive}">
+          ${appState.diffPreviewActive ? '退出课表对比' : '课表对比'}
+        </button>
+        <button type="button" class="btn btn-xs btn-ghost" data-clear-diff>清空</button>
+      </div>
+    `;
+  }
+
+  function toggleCompareRank(rank) {
+    const idx = appState.compareRanks.indexOf(rank);
+    if (idx >= 0) {
+      appState.compareRanks.splice(idx, 1);
+      if (appState.diffBaseRank === rank) {
+        appState.diffBaseRank = appState.compareRanks[0] ?? null;
+      }
+      if (appState.compareRanks.length < 2 && appState.diffPreviewActive) {
+        appState.diffPreviewActive = false;
+      }
+    } else {
+      appState.compareRanks.push(rank);
+      appState.compareRanks.sort((a, b) => a - b);
+      if (!appState.diffBaseRank || !appState.compareRanks.includes(appState.diffBaseRank)) {
+        appState.diffBaseRank = appState.compareRanks[0];
+      }
+    }
+    renderTimetable();
+    renderArrangements();
+    if (document.getElementById('modal-arr-diff')?.open) {
+      renderArrDiffModal();
+    }
+  }
+
+  function formatSignedDelta(delta, decimals = 1, suffix = '', invertGood = false) {
+    if (Math.abs(delta) < 1e-6) return '';
+    const sign = delta > 0 ? '+' : '−';
+    const absText = decimals === 0 ? String(Math.round(Math.abs(delta))) : Math.abs(delta).toFixed(decimals);
+    const isPositiveGood = invertGood ? delta < 0 : delta > 0;
+    const cls = isPositiveGood ? 'good' : 'low';
+    return `<span class="diff-delta ${cls}">${sign}${absText}${suffix}</span>`;
+  }
+
+  function buildMultiArrangementDiff(selectedArrs, baseArr) {
+    const poolByJxb = new Map(appState.courses.map((c) => [c.jxb_id, c]));
+    const desireWeight = { must: 2, normal: 1, optional: 0 };
+    const groupMap = new Map();
+
+    for (const arr of selectedArrs) {
+      for (const rawCourse of arr.courses) {
+        const enriched = poolByJxb.get(rawCourse.jxb_id) || rawCourse;
+        const course = { ...enriched, probability: rawCourse.probability || enriched.probability };
+        const key = course.kch_id ? `kch:${course.kch_id}` : `jxb:${course.jxb_id}`;
+        if (!groupMap.has(key)) {
+          groupMap.set(key, {
+            key,
+            kch_id: course.kch_id || '',
+            kcmc: course.kcmc || course.jxbmc,
+            credits: course.credits,
+            desire: course.desire || 'normal',
+            byRank: new Map(),
+          });
+        }
+        const group = groupMap.get(key);
+        if ((desireWeight[course.desire] ?? 1) > (desireWeight[group.desire] ?? 1)) {
+          group.desire = course.desire;
+        }
+        group.byRank.set(arr.rank, course);
+      }
+    }
+
+    const groups = [];
+    let commonCount = 0;
+    let swapCount = 0;
+    let presenceCount = 0;
+
+    for (const group of groupMap.values()) {
+      const presentCount = group.byRank.size;
+      const uniqueJxbs = new Set([...group.byRank.values()].map((c) => c.jxb_id));
+      let kind = 'common';
+      let order = 2;
+      if (presentCount === selectedArrs.length && uniqueJxbs.size === 1) {
+        kind = 'common';
+        order = 2;
+        commonCount++;
+      } else if (presentCount === selectedArrs.length && uniqueJxbs.size > 1) {
+        kind = 'swap';
+        order = 0;
+        swapCount++;
+      } else {
+        kind = uniqueJxbs.size > 1 ? 'swap_presence' : 'presence';
+        order = 1;
+        presenceCount++;
+      }
+      groups.push({ ...group, kind, order });
+    }
+
+    groups.sort((a, b) =>
+      a.order - b.order
+      || (desireWeight[b.desire] ?? 1) - (desireWeight[a.desire] ?? 1)
+      || a.kch_id.localeCompare(b.kch_id)
+    );
+
+    const earlyCounts = new Map();
+    for (const arr of selectedArrs) {
+      let count = 0;
+      for (const rawCourse of arr.courses) {
+        const enriched = poolByJxb.get(rawCourse.jxb_id) || rawCourse;
+        count += countEarlyMorningSlots(enriched);
+      }
+      earlyCounts.set(arr.rank, count);
+    }
+
+    return {
+      groups,
+      commonCount,
+      swapCount,
+      presenceCount,
+      earlyCounts,
+      baseRank: baseArr.rank,
+    };
+  }
+
+  function openArrDiffModal(initialCount = 0) {
+    if (appState.arrangements.length < 2) {
+      toast('至少需要 2 个排列方案才能对比差异', 'warn');
+      return;
+    }
+    if (initialCount >= 2 || appState.compareRanks.length < 2) {
+      const targetCount = Math.max(2, initialCount || 2);
+      appState.compareRanks = appState.arrangements.slice(0, targetCount).map((a) => a.rank);
+      appState.diffBaseRank = appState.compareRanks[0];
+      renderArrangements();
+      renderTimetable();
+    }
+    renderArrDiffModal();
+    openModal('modal-arr-diff');
+  }
+
+  function renderArrDiffModal() {
+    const body = document.getElementById('arr-diff-body');
+    const summaryEl = document.getElementById('arr-diff-summary');
+    const toTtBtn = document.getElementById('btn-diff-to-timetable');
+    if (!body) return;
+
+    const selected = getSelectedDiffArrangements();
+    const maxChipRank = Math.max(12, ...appState.compareRanks);
+    const pickerArrs = appState.arrangements.filter((a) => a.rank <= maxChipRank);
+    const chipsHtml = pickerArrs.map((arr) => {
+      const active = appState.compareRanks.includes(arr.rank);
+      const isBase = active && selected.length >= 2 && getDiffBaseArrangement(selected)?.rank === arr.rank;
+      return `
+        <button type="button" class="diff-plan-chip ${active ? 'active' : ''}" data-diff-chip="${arr.rank}" aria-pressed="${active}">
+          <span>#${arr.rank}${isBase ? ' · 基准' : ''}</span>
+          <small>${arr.total_count}门 · ${arr.joint_percent.toFixed(0)}%</small>
+        </button>
+      `;
+    }).join('');
+
+    if (selected.length < 2) {
+      summaryEl.textContent = `当前已选 ${selected.length} 个方案，请至少勾选 2 个方案。`;
+      toTtBtn.disabled = true;
+      body.innerHTML = `
+        <div class="diff-controls">
+          <div class="diff-chip-row" role="group" aria-label="选择参与对比的排列方案">${chipsHtml}</div>
+        </div>
+        <div class="empty-state">请在上方至少点选 <strong>2 个排列方案</strong> 以生成 Diff 对比预览。</div>
+      `;
+      return;
+    }
+
+    toTtBtn.disabled = false;
+    const base = getDiffBaseArrangement(selected);
+    const diff = buildMultiArrangementDiff(selected, base);
+    const baseEarly = diff.earlyCounts.get(base.rank) || 0;
+
+    summaryEl.textContent = `对比 ${selected.length} 个方案（基准 #${base.rank}）· 同课号换班 ${diff.swapCount} 门 · 增减 ${diff.presenceCount} 门 · 完全一致 ${diff.commonCount} 门`;
+
+    const baseOptions = selected
+      .map((a) => `<option value="${a.rank}" ${a.rank === base.rank ? 'selected' : ''}>方案 #${a.rank}（${a.total_count} 门 · ${a.joint_percent.toFixed(1)}%）</option>`)
+      .join('');
+
+    const planHeadCols = selected.map((arr) => {
+      const isBase = arr.rank === base.rank;
+      return `
+        <th scope="col" class="${isBase ? 'is-base-col' : ''}">
+          <div class="diff-col-head">
+            <span class="rank-num">#${arr.rank}</span>
+            <div>
+              <div>方案 #${arr.rank} ${isBase ? '<span class="mini-pill mini-diff-base">基准</span>' : ''}</div>
+              <div class="muted">${arr.total_count} 门 · ${arr.total_credits} 学分</div>
+            </div>
+          </div>
+        </th>
+      `;
+    }).join('');
+
+    const metricRows = `
+      <tr>
+        <th scope="row">门数 / 总学分</th>
+        ${selected.map((a) => {
+          const isBase = a.rank === base.rank;
+          const dCount = isBase ? '' : formatSignedDelta(a.total_count - base.total_count, 0, ' 门');
+          const dCred = isBase ? '' : formatSignedDelta(a.total_credits - base.total_credits, 1, ' 学分');
+          return `<td class="${isBase ? 'is-base-col' : ''}"><b>${a.total_count} 门 · ${a.total_credits} 学分</b> ${dCount} ${dCred}</td>`;
+        }).join('')}
+      </tr>
+      <tr>
+        <th scope="row">联合选上概率</th>
+        ${selected.map((a) => {
+          const isBase = a.rank === base.rank;
+          const dJoint = isBase ? '' : formatSignedDelta(a.joint_percent - base.joint_percent, 1, '%');
+          return `<td class="${isBase ? 'is-base-col' : ''}"><b>${a.joint_percent.toFixed(1)}%</b> ${dJoint}</td>`;
+        }).join('')}
+      </tr>
+      <tr>
+        <th scope="row">预计选中 / 稳选</th>
+        ${selected.map((a) => {
+          const isBase = a.rank === base.rank;
+          const dExp = isBase ? '' : formatSignedDelta(a.expected_courses - base.expected_courses, 2, ' 门');
+          return `<td class="${isBase ? 'is-base-col' : ''}">预计 <b>${a.expected_courses.toFixed(2)}</b> 门 ${dExp}<div class="muted">稳选（≥${appState.stableProbabilityPercent}%）${a.stable_count} 门</div></td>`;
+        }).join('')}
+      </tr>
+      <tr>
+        <th scope="row">想要程度构成</th>
+        ${selected.map((a) => {
+          const isBase = a.rank === base.rank;
+          const dMust = isBase ? '' : formatSignedDelta(a.must_count - base.must_count, 0, ' 特想');
+          return `<td class="${isBase ? 'is-base-col' : ''}">★特想 <b>${a.must_count}</b> · 一般 ${a.normal_count}${a.optional_count ? ` · 可丢 ${a.optional_count}` : ''} ${dMust}</td>`;
+        }).join('')}
+      </tr>
+      <tr>
+        <th scope="row">早八时段（1–2节）</th>
+        ${selected.map((a) => {
+          const isBase = a.rank === base.rank;
+          const ec = diff.earlyCounts.get(a.rank) || 0;
+          const dEarly = isBase ? '' : formatSignedDelta(ec - baseEarly, 0, ' 次', true);
+          return `<td class="${isBase ? 'is-base-col' : ''}"><span class="mini-pill ${ec === 0 ? 'mini-p-high' : 'mini-p-mid'}">${ec === 0 ? '无早八' : `${ec} 次早八`}</span> ${dEarly}</td>`;
+        }).join('')}
+      </tr>
+      <tr>
+        <th scope="row">快捷操作</th>
+        ${selected.map((a) => `
+          <td class="${a.rank === base.rank ? 'is-base-col' : ''}">
+            <div class="diff-col-actions">
+              <button type="button" class="btn btn-xs btn-secondary" data-diff-single-preview="${a.rank}">预览 #${a.rank}</button>
+              <button type="button" class="btn btn-xs btn-primary" data-diff-apply="${a.rank}">选取 #${a.rank}</button>
+            </div>
+          </td>
+        `).join('')}
+      </tr>
+    `;
+
+    const visibleGroups = appState.diffOnlyChanges
+      ? diff.groups.filter((g) => g.kind !== 'common')
+      : diff.groups;
+
+    const kindBadge = (kind) => {
+      if (kind === 'swap') return '<span class="mini-pill mini-same">⇄ 同课号换班</span>';
+      if (kind === 'swap_presence') return '<span class="mini-pill mini-conflict">⇄ 换班且增减</span>';
+      if (kind === 'presence') return '<span class="mini-pill mini-p-mid">± 方案增减</span>';
+      return '<span class="mini-pill mini-p-high">✓ 各方案一致</span>';
+    };
+
+    const courseRows = visibleGroups.length
+      ? visibleGroups.map((group) => {
+          const baseCourse = group.byRank.get(base.rank) || null;
+          const cells = selected.map((arr) => {
+            const c = group.byRank.get(arr.rank) || null;
+            const isBase = arr.rank === base.rank;
+            const schedText = c ? (c.schedule_text || '').replace(/\n/g, ' / ') : '';
+
+            if (isBase) {
+              if (!c) {
+                return `<td class="is-base-col diff-cell-empty"><span class="muted">— 基准未选</span></td>`;
+              }
+              return `
+                <td class="is-base-col diff-cell-base">
+                  <div class="diff-cell-title"><b>${esc(c.jxbmc)}</b> <span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability)}</span></div>
+                  <div class="muted">${esc(c.teacher || '未知教师')} · ${esc(schedText || '未标注时间')}</div>
+                </td>
+              `;
+            }
+
+            if (!c && !baseCourse) {
+              return `<td class="diff-cell-empty"><span class="muted">— 未选</span></td>`;
+            }
+            if (!c && baseCourse) {
+              return `
+                <td class="diff-cell-drop">
+                  <div><span class="diff-badge drop">− 移出</span></div>
+                  <div class="muted">移出 ${esc(baseCourse.jxbmc)}</div>
+                </td>
+              `;
+            }
+            if (c && !baseCourse) {
+              return `
+                <td class="diff-cell-add">
+                  <div class="diff-cell-title"><span class="diff-badge add">+ 新增</span> <b>${esc(c.jxbmc)}</b> <span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability)}</span></div>
+                  <div class="muted">${esc(c.teacher || '未知教师')} · ${esc(schedText || '未标注时间')}</div>
+                </td>
+              `;
+            }
+            if (c.jxb_id === baseCourse.jxb_id) {
+              return `
+                <td class="diff-cell-same">
+                  <div><span class="diff-badge same">= 一致</span> <span class="muted">${esc(c.jxbmc)}</span></div>
+                </td>
+              `;
+            }
+
+            // Same course code, swapped teaching class!
+            const teacherChanged = (c.teacher || '') !== (baseCourse.teacher || '');
+            const timeChanged = (c.schedule_text || '') !== (baseCourse.schedule_text || '');
+            const pDelta = c.probability?.p != null && baseCourse.probability?.p != null
+              ? formatSignedDelta(c.probability.p_percent - baseCourse.probability.p_percent, 0, '%')
+              : '';
+            return `
+              <td class="diff-cell-swap">
+                <div class="diff-cell-title">
+                  <span class="diff-badge swap">⇄ 换班</span>
+                  <b>${esc(c.jxbmc)}</b>
+                  <span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability)}</span>
+                  ${pDelta}
+                </div>
+                <div class="${teacherChanged ? 'diff-changed-field' : 'muted'}">${teacherChanged ? '教师变更：' : ''}${esc(c.teacher || '未知教师')}</div>
+                <div class="${timeChanged ? 'diff-changed-field' : 'muted'}">${esc(schedText || '未标注时间')}</div>
+              </td>
+            `;
+          }).join('');
+
+          return `
+            <tr class="diff-course-tr kind-${esc(group.kind)}">
+              <th scope="row">
+                <div class="diff-course-head">
+                  <span class="desire-pill ${esc(group.desire)}">${esc(desireLabel(group.desire))}</span>
+                  <b>${esc(group.kcmc)}</b>
+                </div>
+                <div class="muted">${esc(group.kch_id || '无课程号')} · ${group.credits} 学分</div>
+                <div style="margin-top:4px">${kindBadge(group.kind)}</div>
+              </th>
+              ${cells}
+            </tr>
+          `;
+        }).join('')
+      : `<tr><td colspan="${selected.length + 1}" class="empty-state">所选排列方案的课程与教学班完全一致，无差异项。</td></tr>`;
+
+    body.innerHTML = `
+      <div class="diff-controls">
+        <div class="diff-chip-row" role="group" aria-label="选择参与对比的排列方案">${chipsHtml}</div>
+        <div class="diff-toolbar-options">
+          <label class="inline-field" for="arr-diff-base">
+            对比基准：
+            <select id="arr-diff-base" class="select">${baseOptions}</select>
+          </label>
+          <label class="checkbox-inline" for="arr-diff-only-changes">
+            <input id="arr-diff-only-changes" type="checkbox" ${appState.diffOnlyChanges ? 'checked' : ''} />
+            仅看差异课程（隐藏 ${diff.commonCount} 门一致课程）
+          </label>
+        </div>
+      </div>
+
+      <div class="diff-section">
+        <h2>核心指标对比</h2>
+        <div class="import-results">
+          <table class="imp-table diff-table diff-metrics-table">
+            <thead>
+              <tr>
+                <th scope="col">指标维度</th>
+                ${planHeadCols}
+              </tr>
+            </thead>
+            <tbody>${metricRows}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="diff-section">
+        <h2>课程与教学班 Diff 明细</h2>
+        <div class="import-results">
+          <table class="imp-table diff-table diff-courses-table">
+            <thead>
+              <tr>
+                <th scope="col">课程 / 差异类型</th>
+                ${planHeadCols}
+              </tr>
+            </thead>
+            <tbody>${courseRows}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
   function renderArrangements() {
+    renderArrCompareBar();
     const box = document.getElementById('arrangements-list');
     if (appState.mode === 'round2') {
       box.innerHTML = '';
@@ -457,7 +1085,8 @@
     const stableStrategy = appState.arrangementStrategy === 'stable_courses';
     box.innerHTML = appState.arrangements
       .map((arr) => {
-        const isPreview = appState.previewRank === arr.rank;
+        const isPreview = !appState.diffPreviewActive && appState.previewRank === arr.rank;
+        const isCompared = appState.compareRanks.includes(arr.rank);
         const pCls = arr.joint_probability >= 0.6 ? 'good' : arr.joint_probability >= 0.25 ? 'mid' : 'low';
         const jointMetric = `<span class="metric-tag ${pCls}" title="所有课程联合选上概率 Π(p)">联合概率 ${arr.joint_percent.toFixed(1)}%</span>`;
         const headlineMetric = stableStrategy
@@ -478,7 +1107,7 @@
           .join('');
 
         return `
-          <div class="arr-card ${isPreview ? 'active-preview' : ''}">
+          <div class="arr-card ${isPreview ? 'active-preview' : ''} ${isCompared ? 'is-compared' : ''}">
             <div class="arr-head">
               <div class="arr-rank">
                 <span class="rank-num">#${arr.rank}</span>
@@ -497,6 +1126,11 @@
             </div>
             <div class="arr-courses">${rowsHtml}</div>
             <div class="arr-actions">
+              ${appState.arrangements.length >= 2 ? `
+                <button type="button" class="btn btn-xs ${isCompared ? 'btn-compare-on' : 'btn-ghost'} btn-arr-compare" data-rank="${arr.rank}" aria-pressed="${isCompared}">
+                  ${isCompared ? '✓ 对比中' : '+ 对比'}
+                </button>
+              ` : ''}
               <button class="btn btn-xs btn-secondary btn-arr-preview" data-rank="${arr.rank}" aria-pressed="${isPreview}">
                 ${isPreview ? '正在预览' : '预览课表'}
               </button>
@@ -752,40 +1386,101 @@
     return `<span class="mini-pill ${pBadgeClass(probability?.p)}">${pText(probability)}</span>`;
   }
 
-  function renderImportCandidates(containerId, list, checkPrefix, { preserveSelection = false, appendFrom = 0 } = {}) {
+  function renderImportCandidates(
+    containerId,
+    list,
+    checkPrefix,
+    { preserveSelection = false, excludeEarlyMorning = false, reduceConflicts = false } = {}
+  ) {
     const box = document.getElementById(containerId);
-    if (!list.length) {
-      box.innerHTML = `<div class="empty-state">暂无可导入的教学班数据。</div>`;
-      updateImportSelectedCount();
-      return;
-    }
-
-    const existingCourses = new Map(appState.courses.map((c) => [c.jxb_id, c]));
-    const existingRows = appendFrom > 0 ? box.querySelector('tbody') : null;
-    if (!existingRows) appendFrom = 0;
-    const selections = new Map();
-    if (preserveSelection) {
+    if (!box._selectionState || !preserveSelection) {
+      box._selectionState = new Map();
+    } else {
       box.querySelectorAll(`.${checkPrefix}-chk`).forEach((checkbox) => {
-        selections.set(Number(checkbox.dataset.idx), {
+        const idx = Number(checkbox.dataset.idx);
+        const item = list[idx];
+        if (!item?.jxb_id) return;
+        box._selectionState.set(item.jxb_id, {
           checked: checkbox.checked,
           desire: checkbox.closest('tr').querySelector('select').value,
         });
       });
     }
-    const rows = list.slice(appendFrom).map((c, index) => {
-      const idx = appendFrom + index;
+
+    if (!list.length) {
+      box.innerHTML = `<div class="empty-state">暂无可导入的教学班数据。</div>`;
+      updateImportSelectedCount();
+      return { totalCount: 0, visibleCount: 0, hiddenEarlyCount: 0, noConflictCount: 0, conflictCount: 0 };
+    }
+
+    const selectionState = box._selectionState;
+    const defaultDesire = document.getElementById(
+      checkPrefix === 'live' ? 'imp-batch-desire' : 'scan-batch-desire'
+    )?.value || 'normal';
+    const existingCourses = new Map(appState.courses.map((c) => [c.jxb_id, c]));
+    const hasPoolCourses = appState.courses.length > 0;
+
+    const entries = list.map((c, idx) => ({
+      course: c,
+      idx,
+      early8: hasEarlyMorning(c),
+      conflict: analyzeCandidateConflicts(c, appState.courses),
+    }));
+
+    if (excludeEarlyMorning) {
+      for (const entry of entries) {
+        if (entry.early8 && selectionState.has(entry.course.jxb_id)) {
+          selectionState.set(entry.course.jxb_id, {
+            ...selectionState.get(entry.course.jxb_id),
+            checked: false,
+          });
+        }
+      }
+    }
+
+    const visible = excludeEarlyMorning ? entries.filter((e) => !e.early8) : entries;
+    const hiddenEarlyCount = entries.length - visible.length;
+
+    if (!visible.length) {
+      box.innerHTML = `<div class="empty-state">当前共 ${entries.length} 个结果均含早八（早上 1–2 节），已被一键排除。可取消勾选「排除早八」查看，或继续搜索更多课程。</div>`;
+      updateImportSelectedCount();
+      return { totalCount: entries.length, visibleCount: 0, hiddenEarlyCount, noConflictCount: 0, conflictCount: 0 };
+    }
+
+    const renderRow = (entry) => {
+      const { course: c, idx, early8, conflict } = entry;
       const saved = existingCourses.get(c.jxb_id);
-      const selection = selections.get(idx);
-      const desire = selection?.desire || 'normal';
+      const selection = selectionState.get(c.jxb_id);
+      const desire = selection?.desire || defaultDesire;
+      const conflictNames = conflict.conflicts.map((x) => x.jxbmc).join('、');
+
+      let conflictBadgeHtml = '';
+      if (conflict.count > 0) {
+        conflictBadgeHtml = `
+          <div class="imp-conflict-line">
+            <span class="mini-pill mini-conflict" title="与已导入课程时间冲突：${esc(conflictNames)}">⚡冲突 ${conflict.count} 门</span>
+            <span class="muted imp-conflict-names" title="${esc(conflictNames)}">${esc(conflictNames)}</span>
+          </div>`;
+      } else if (reduceConflicts && hasPoolCourses) {
+        conflictBadgeHtml = `<div class="imp-conflict-line"><span class="mini-pill mini-p-high">✓ 无冲突</span></div>`;
+      }
+
       return `
-        <tr>
+        <tr data-idx="${idx}" data-jxb="${esc(c.jxb_id)}" class="${conflict.count > 0 ? 'has-time-conflict' : ''}">
           <td><input type="checkbox" class="${checkPrefix}-chk" data-idx="${idx}" aria-label="选择 ${esc(c.jxbmc)}" ${selection?.checked ? 'checked' : ''} /></td>
           <td>
-            <div style="font-weight:700">${esc(c.jxbmc)} ${saved ? '<span class="mini-pill mini-p-high">已在课表</span>' : ''}</div>
+            <div class="imp-class-title">
+              <b>${esc(c.jxbmc)}</b>
+              ${saved ? '<span class="mini-pill mini-p-high">已在课表</span>' : conflict.hasSameKch ? '<span class="mini-pill mini-same">同课号候选</span>' : ''}
+            </div>
             <div class="muted">${esc(c.kch_id)} · ${c.credits} 学分</div>
           </td>
           <td>${esc(c.teacher)}<div class="muted">${esc(c.teacher_title)}</div></td>
-          <td>${esc((c.schedule_text || '').replace(/\n/g, ' / '))}<div class="muted">${esc(c.campus)}</div></td>
+          <td>
+            <div>${esc((c.schedule_text || '').replace(/\n/g, ' / '))}${early8 ? ' <span class="mini-pill mini-p-mid" title="含早上第 1–2 节">早八</span>' : ''}</div>
+            <div class="muted">${esc(c.campus)}</div>
+            ${conflictBadgeHtml}
+          </td>
           <td class="imp-breakdown">${importBreakdownMarkup(c)}</td>
           <td class="imp-probability">${importProbabilityMarkup(c, saved)}</td>
           <td>
@@ -797,29 +1492,80 @@
           </td>
         </tr>
       `;
-    }).join('');
+    };
 
-    if (existingRows) {
-      existingRows.insertAdjacentHTML('beforeend', rows);
+    let tbodyHtml = '';
+    let noConflictCount = 0;
+    let conflictCount = 0;
+
+    if (reduceConflicts) {
+      const noConflict = visible.filter((e) => e.conflict.count === 0);
+      const withConflict = visible
+        .filter((e) => e.conflict.count > 0)
+        .sort((a, b) =>
+          a.conflict.count - b.conflict.count
+          || a.conflict.overlapUnits - b.conflict.overlapUnits
+          || a.idx - b.idx
+        );
+      noConflictCount = noConflict.length;
+      conflictCount = withConflict.length;
+
+      tbodyHtml += noConflict.map(renderRow).join('');
+      if (withConflict.length > 0) {
+        const dividerText = noConflict.length > 0
+          ? `以下 ${withConflict.length} 个教学班与当前课表存在时间冲突 · 按冲突由少到多排序`
+          : `暂无无冲突教学班 · 以下 ${withConflict.length} 个教学班按冲突由少到多排序`;
+        tbodyHtml += `
+          <tr class="imp-divider-row">
+            <td colspan="7">
+              <div class="imp-conflict-divider" role="separator">
+                <span>${esc(dividerText)}</span>
+              </div>
+            </td>
+          </tr>
+        `;
+        tbodyHtml += withConflict.map(renderRow).join('');
+      }
     } else {
-      box.innerHTML = `
-        <table class="imp-table">
-          <thead>
-            <tr>
-              <th scope="col">选择</th>
-              <th scope="col">教学班 / 课程号</th>
-              <th scope="col">教师</th>
-              <th scope="col">上课时间 / 校区</th>
-              <th scope="col">实时人数明细</th>
-              <th scope="col">选上概率</th>
-              <th scope="col">想要程度</th>
-            </tr>
-          </thead>
-          <tbody>${rows}</tbody>
-        </table>
-      `;
+      noConflictCount = visible.filter((e) => e.conflict.count === 0).length;
+      conflictCount = visible.length - noConflictCount;
+      tbodyHtml = visible.map(renderRow).join('');
     }
+
+    box.innerHTML = `
+      <table class="imp-table">
+        <thead>
+          <tr>
+            <th scope="col">选择</th>
+            <th scope="col">教学班 / 课程号</th>
+            <th scope="col">教师</th>
+            <th scope="col">上课时间 / 校区</th>
+            <th scope="col">实时人数明细</th>
+            <th scope="col">选上概率</th>
+            <th scope="col">想要程度</th>
+          </tr>
+        </thead>
+        <tbody>${tbodyHtml}</tbody>
+      </table>
+    `;
     updateImportSelectedCount();
+    return {
+      totalCount: entries.length,
+      visibleCount: visible.length,
+      hiddenEarlyCount,
+      noConflictCount,
+      conflictCount,
+    };
+  }
+
+  function renderLiveSearchCandidates({ preserveSelection = true } = {}) {
+    const excludeEarlyMorning = Boolean(document.getElementById('imp-exclude-early8')?.checked);
+    const reduceConflicts = Boolean(document.getElementById('imp-reduce-conflict')?.checked);
+    return renderImportCandidates('imp-live-results', appState.liveCandidates, 'live', {
+      preserveSelection,
+      excludeEarlyMorning,
+      reduceConflicts,
+    });
   }
 
   function activeImportTab() {
@@ -850,6 +1596,8 @@
     const startInput = document.getElementById('imp-search-start');
     const endInput = document.getElementById('imp-search-end');
     const countInput = document.getElementById('imp-search-count');
+    const excludeEarlyInput = document.getElementById('imp-exclude-early8');
+    const reduceConflictInput = document.getElementById('imp-reduce-conflict');
     const detailsInput = document.getElementById('imp-fetch-bd');
     const delayInput = document.getElementById('imp-delay');
     const searchButton = document.getElementById('btn-do-live-search');
@@ -859,6 +1607,7 @@
     const detailsStatus = document.getElementById('imp-search-details-status');
     let lastQuery = null;
     let nextOffset = null;
+    let baseStatusText = '';
     let breakdownQueue = Promise.resolve();
 
     DAYS.forEach((label, index) => dayInput.add(new Option(label, String(index + 1))));
@@ -876,6 +1625,24 @@
     endInput.addEventListener('input', clearRangeError);
     detailsInput.addEventListener('change', () => { delayInput.disabled = !detailsInput.checked; });
 
+    function refreshLiveResultsDisplay(preserveSelection = true) {
+      if (!appState.liveCandidates.length) return;
+      const stats = renderLiveSearchCandidates({ preserveSelection });
+      let text = baseStatusText || `找到 ${stats.totalCount} 个教学班。`;
+      if (stats.hiddenEarlyCount > 0) {
+        text += ` 已排除 ${stats.hiddenEarlyCount} 个早八班，展示 ${stats.visibleCount} 个。`;
+      } else if (!excludeEarlyInput.checked && lastQuery?.filter?.exclude_early_morning) {
+        text += ' 已取消排除早八，重新点击「搜索课程」可拉取含早八教学班。';
+      }
+      if (reduceConflictInput.checked && stats.visibleCount > 0) {
+        text += ` 无冲突 ${stats.noConflictCount} 个，有冲突 ${stats.conflictCount} 个。`;
+      }
+      status.textContent = text;
+    }
+
+    excludeEarlyInput.addEventListener('change', () => refreshLiveResultsDisplay(true));
+    reduceConflictInput.addEventListener('change', () => refreshLiveResultsDisplay(true));
+
     function queueBreakdowns(query, candidates, startIndex) {
       if (!query.fetchDetails || !candidates.length) return;
       query.pendingDetails++;
@@ -890,13 +1657,12 @@
 
           const detailsById = new Map((res.candidates || []).map((c) => [c.jxb_id, c]));
           const savedById = new Map(appState.courses.map((c) => [c.jxb_id, c]));
-          const rows = results.querySelector('tbody')?.rows;
           candidates.forEach((candidate, offset) => {
             const index = startIndex + offset;
             const enriched = detailsById.get(candidate.jxb_id);
             if (!enriched?.breakdown || appState.liveCandidates[index]?.jxb_id !== candidate.jxb_id) return;
             appState.liveCandidates[index] = enriched;
-            const row = rows?.[index];
+            const row = results.querySelector(`tr[data-idx="${index}"]`);
             if (!row) return;
             row.querySelector('.imp-breakdown').innerHTML = importBreakdownMarkup(enriched);
             row.querySelector('.imp-probability').innerHTML = importProbabilityMarkup(enriched, savedById.get(enriched.jxb_id));
@@ -941,13 +1707,18 @@
         appState.liveCandidates = [...previous, ...added];
         nextOffset = res.has_more && Number.isInteger(res.next_offset) && res.next_offset > offset ? res.next_offset : null;
         const count = appState.liveCandidates.length;
-        status.textContent = append
+        baseStatusText = append
           ? `本批新增 ${added.length} 个教学班，累计 ${count} 个。`
           : `找到 ${count} 个教学班。`;
-        if (res.partial) status.textContent += ` ${res.warning || '部分课程查询失败，可重新搜索。'}`;
-        if (nextOffset !== null) status.textContent += ' 还有课程可继续搜索。';
+        if (res.partial) baseStatusText += ` ${res.warning || '部分课程查询失败，可重新搜索。'}`;
+        if (nextOffset !== null) baseStatusText += ' 还有课程可继续搜索。';
+        status.textContent = baseStatusText;
         if (!append || added.length) {
-          renderImportCandidates('imp-live-results', appState.liveCandidates, 'live', { appendFrom: previous.length });
+          if (appState.liveCandidates.length) {
+            refreshLiveResultsDisplay(append);
+          } else {
+            renderLiveSearchCandidates({ preserveSelection: false });
+          }
         }
         queueBreakdowns(query, added, previous.length);
       } catch (err) {
@@ -972,7 +1743,16 @@
       const start_period = Number(data.get('start_period')) || null;
       const end_period = Number(data.get('end_period')) || null;
       const period_count = Number(data.get('period_count')) || null;
-      const filter = day || start_period || end_period || period_count ? { day, start_period, end_period, period_count } : null;
+      const exclude_early_morning = data.has('exclude_early_morning');
+      const filter = day || start_period || end_period || period_count || exclude_early_morning
+        ? {
+            day,
+            start_period,
+            end_period,
+            period_count,
+            ...(exclude_early_morning ? { exclude_early_morning: true } : {}),
+          }
+        : null;
       if (start_period !== null && end_period !== null && start_period > end_period) {
         endInput.setCustomValidity('结束节次应等于或晚于起始节次。');
         endInput.setAttribute('aria-invalid', 'true');
@@ -1233,15 +2013,20 @@
 
     ['btn-open-import', 'btn-empty-import'].forEach((id) => {
       document.getElementById(id).addEventListener('click', () => {
-        if (appState.liveCandidates.length) renderImportCandidates('imp-live-results', appState.liveCandidates, 'live', { preserveSelection: true });
+        if (appState.liveCandidates.length) renderLiveSearchCandidates({ preserveSelection: true });
         if (appState.scanCandidates.length) renderImportCandidates('imp-scan-results', appState.scanCandidates, 'scan', { preserveSelection: true });
         openModal('modal-import');
         updateImportSelectedCount();
       });
     });
 
+    document.getElementById('btn-open-diff-modal').addEventListener('click', () => {
+      openArrDiffModal();
+    });
+
     document.getElementById('btn-exit-preview').addEventListener('click', () => {
       appState.previewRank = null;
+      appState.diffPreviewActive = false;
       renderTimetable();
       renderArrangements();
       document.getElementById('timetable-grid').parentElement.focus();
@@ -1258,6 +2043,9 @@
       if (!confirm(`确定清空全部 ${appState.courses.length} 个预导入教学班吗？（不会影响教务实际已选课）`)) return;
       const res = await api().clear_courses();
       appState.previewRank = null;
+      appState.compareRanks = [];
+      appState.diffBaseRank = null;
+      appState.diffPreviewActive = false;
       applyAppState(res.state);
       toast('已清空预导入课表', 'ok');
     });
@@ -1292,20 +2080,101 @@
     document.getElementById('arrangement-strategy').addEventListener('change', (e) => {
       changeArrangementStrategy(e.target.value);
     });
+    document.getElementById('arr-compare-bar').addEventListener('click', (e) => {
+      const quickBtn = e.target.closest('[data-quick-diff]');
+      if (quickBtn) {
+        openArrDiffModal(Number(quickBtn.dataset.quickDiff));
+        return;
+      }
+      if (e.target.closest('[data-open-diff]')) {
+        openArrDiffModal();
+        return;
+      }
+      if (e.target.closest('[data-toggle-tt-diff]')) {
+        appState.diffPreviewActive = !appState.diffPreviewActive;
+        if (appState.diffPreviewActive) appState.previewRank = null;
+        renderTimetable();
+        renderArrangements();
+        return;
+      }
+      if (e.target.closest('[data-clear-diff]')) {
+        appState.compareRanks = [];
+        appState.diffBaseRank = null;
+        appState.diffPreviewActive = false;
+        renderTimetable();
+        renderArrangements();
+      }
+    });
     document.getElementById('arrangements-list').addEventListener('click', (e) => {
+      const cmp = e.target.closest('.btn-arr-compare');
+      if (cmp) {
+        const r = Number(cmp.dataset.rank);
+        toggleCompareRank(r);
+        document.querySelector(`.btn-arr-compare[data-rank="${r}"]`)?.focus();
+        return;
+      }
       const pv = e.target.closest('.btn-arr-preview');
       if (pv) {
         const r = Number(pv.dataset.rank);
+        appState.diffPreviewActive = false;
         appState.previewRank = appState.previewRank === r ? null : r;
         renderTimetable();
         renderArrangements();
-        document.querySelector(`.btn-arr-preview[data-rank="${r}"]`).focus();
+        document.querySelector(`.btn-arr-preview[data-rank="${r}"]`)?.focus();
         return;
       }
       const ap = e.target.closest('.btn-arr-apply');
       if (ap) {
         openApplyPreview(Number(ap.dataset.rank));
       }
+    });
+
+    const diffDialog = document.getElementById('modal-arr-diff');
+    diffDialog.addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-diff-chip]');
+      if (chip) {
+        const r = Number(chip.dataset.diffChip);
+        toggleCompareRank(r);
+        diffDialog.querySelector(`[data-diff-chip="${r}"]`)?.focus();
+        return;
+      }
+      const singlePrev = e.target.closest('[data-diff-single-preview]');
+      if (singlePrev) {
+        const r = Number(singlePrev.dataset.diffSinglePreview);
+        appState.diffPreviewActive = false;
+        appState.previewRank = r;
+        closeModal('modal-arr-diff');
+        renderTimetable();
+        renderArrangements();
+        return;
+      }
+      const applyBtn = e.target.closest('[data-diff-apply]');
+      if (applyBtn) {
+        const r = Number(applyBtn.dataset.diffApply);
+        closeModal('modal-arr-diff');
+        openApplyPreview(r);
+      }
+    });
+    diffDialog.addEventListener('change', (e) => {
+      if (e.target.id === 'arr-diff-base') {
+        appState.diffBaseRank = Number(e.target.value);
+        renderArrDiffModal();
+        if (appState.diffPreviewActive) renderTimetable();
+        return;
+      }
+      if (e.target.id === 'arr-diff-only-changes') {
+        appState.diffOnlyChanges = e.target.checked;
+        renderArrDiffModal();
+      }
+    });
+    document.getElementById('btn-diff-to-timetable').addEventListener('click', () => {
+      if (getSelectedDiffArrangements().length < 2) return;
+      appState.previewRank = null;
+      appState.diffPreviewActive = true;
+      closeModal('modal-arr-diff');
+      renderTimetable();
+      renderArrangements();
+      toast('已在主课表中开启多方案 Diff 对比预览', 'ok');
     });
 
     // Pool filter & actions
@@ -1527,6 +2396,23 @@
       toast('初始化失败：' + err.message, 'err');
     }
     setInterval(() => refreshPortalStatus(true), 5000);
+  }
+
+  if (window.__SHU_TEST_HOOKS__) {
+    window.__SHU_TEST_HOOKS__ = {
+      appState,
+      applyAppState,
+      hasEarlyMorning,
+      countEarlyMorningSlots,
+      analyzeCandidateConflicts,
+      renderImportCandidates,
+      renderLiveSearchCandidates,
+      buildMultiArrangementDiff,
+      buildTimetableDiffContext,
+      toggleCompareRank,
+      openArrDiffModal,
+      renderArrDiffModal,
+    };
   }
 
   if (window.pywebview && window.pywebview.api) {

@@ -61,6 +61,7 @@
                   <div id="view-indicator" class="view-badge" role="status">全部预导入课程</div>
                 </div>
               </div>
+              <button id="btn-open-diff-modal" type="button" class="btn btn-xs btn-secondary hidden">查看 Diff 明细</button>
               <button id="btn-exit-preview" class="btn btn-xs btn-warning hidden">退出预览</button>
             </div>
             <div class="stage-bar-right">
@@ -69,12 +70,15 @@
             </div>
           </div>
 
-          <div class="timetable-legend">
+          <div class="timetable-legend" id="timetable-legend">
             <span><i class="swatch swatch-must" aria-hidden="true"></i> 特别想要</span>
             <span><i class="swatch swatch-normal" aria-hidden="true"></i> 一般</span>
             <span><i class="swatch swatch-optional" aria-hidden="true"></i> 可灵活丢弃</span>
             <span><i class="swatch swatch-conflict" aria-hidden="true"></i> 时间重叠</span>
             <span><i class="swatch swatch-same-kch" aria-hidden="true"></i> 同课号</span>
+            <span class="diff-legend-item hidden"><i class="swatch swatch-diff-common" aria-hidden="true"></i> 各方案共有</span>
+            <span class="diff-legend-item hidden"><i class="swatch swatch-diff-base" aria-hidden="true"></i> 基准方案独有</span>
+            <span class="diff-legend-item hidden"><i class="swatch swatch-diff-alt" aria-hidden="true"></i> 对比方案新增/换班</span>
           </div>
 
           <div class="timetable-frame">
@@ -134,6 +138,7 @@
               </div>
               <p id="arrangement-strategy-hint" class="strategy-hint"></p>
             </fieldset>
+            <div id="arr-compare-bar" class="arr-compare-bar hidden" role="region" aria-label="多方案对比"></div>
             <div id="arrangements-list" class="card-list"></div>
           </div>
 
@@ -216,8 +221,16 @@
                 </div>
               </fieldset>
             </div>
-            <p id="imp-search-time-hint" class="muted search-time-hint">可只按时间搜索。节次范围匹配有重叠的时段，连续节数按单次上课长度匹配。</p>
-            <div class="form-row">
+            <p id="imp-search-time-hint" class="muted search-time-hint">可只按时间搜索。节次范围匹配有重叠的时段，连续节数按单次上课长度匹配；勾选「排除早八」或「减少冲突」会实时作用于搜索结果。</p>
+            <div class="form-row search-options-row">
+              <label class="filter-chip" for="imp-exclude-early8">
+                <input id="imp-exclude-early8" name="exclude_early_morning" type="checkbox" />
+                <span>一键排除早八（1–2节）</span>
+              </label>
+              <label class="filter-chip" for="imp-reduce-conflict">
+                <input id="imp-reduce-conflict" name="reduce_conflicts" type="checkbox" />
+                <span>减少冲突（无冲突优先）</span>
+              </label>
               <label class="checkbox-inline" for="imp-fetch-bd">
                 <input id="imp-fetch-bd" name="fetch_breakdowns" type="checkbox" /> 查询实时人数明细
               </label>
@@ -340,6 +353,25 @@
       </label>
       <button class="btn btn-secondary" data-close="modal-apply" autofocus>取消</button>
       <button id="btn-confirm-apply" class="btn btn-primary">确认执行退课与选课</button>
+    </div>
+  </dialog>
+
+  <!-- Modal: Multi-Arrangement Diff Preview -->
+  <dialog id="modal-arr-diff" class="modal modal-xl" aria-labelledby="arr-diff-title" closedby="any">
+    <div class="modal-header">
+      <div>
+        <h1 id="arr-diff-title">排列方案 Diff 预览</h1>
+        <p id="arr-diff-subtitle">横向对比多个候选方案的核心指标、同课号换班与课程增减。</p>
+      </div>
+      <button class="icon-btn" data-close="modal-arr-diff" aria-label="关闭排列方案对比">×</button>
+    </div>
+    <div class="modal-body" id="arr-diff-body" tabindex="-1"></div>
+    <div class="modal-footer" id="arr-diff-footer">
+      <span id="arr-diff-summary" class="muted" role="status"></span>
+      <div class="footer-actions">
+        <button id="btn-diff-to-timetable" type="button" class="btn btn-secondary">在主课表中叠加上色预览</button>
+        <button type="button" class="btn btn-primary" data-close="modal-arr-diff">关闭</button>
+      </div>
     </div>
   </dialog>
 

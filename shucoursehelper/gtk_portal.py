@@ -60,15 +60,25 @@ class GtkPortalPane:
         self._view.connect("load-failed", self._on_load_failed)
         self._view.connect("web-process-terminated", self._on_web_process_terminated)
 
-        self._back = Gtk.Button(label="返回课表")
-        self._back.connect("clicked", lambda _button: self.hide())
+        self._return_to_workspace = Gtk.Button(label="返回课表")
+        self._return_to_workspace.connect("clicked", lambda _button: self.hide())
+        self._history_back = Gtk.Button(label="后退", sensitive=False, tooltip_text="返回上一页")
+        self._history_back.connect("clicked", lambda _button: self._view.go_back())
+        self._history_forward = Gtk.Button(label="前进", sensitive=False, tooltip_text="前往下一页")
+        self._history_forward.connect("clicked", lambda _button: self._view.go_forward())
+        self._view.get_back_forward_list().connect("changed", self._update_history_buttons)
+        home_button = Gtk.Button(label="教务首页", tooltip_text=self._portal_url)
+        home_button.connect("clicked", self._go_home)
         reload_button = Gtk.Button(label="重新加载")
         reload_button.connect("clicked", lambda _button: self.reload())
         self._load_status = Gtk.Label()
         toolbar = Gtk.Box(spacing=10)
         toolbar.set_border_width(8)
-        toolbar.pack_start(self._back, False, False, 0)
+        toolbar.pack_start(self._return_to_workspace, False, False, 0)
         toolbar.pack_start(Gtk.Label(label="上海大学教务"), False, False, 0)
+        toolbar.pack_start(self._history_back, False, False, 0)
+        toolbar.pack_start(self._history_forward, False, False, 0)
+        toolbar.pack_start(home_button, False, False, 0)
         toolbar.pack_end(reload_button, False, False, 0)
         toolbar.pack_end(self._load_status, False, False, 0)
 
@@ -97,7 +107,7 @@ class GtkPortalPane:
                 self._started = True
             self._stack.set_visible_child_name("portal")
             self.visible = True
-            self._back.grab_focus()
+            self._return_to_workspace.grab_focus()
 
         self._on_gtk(reveal)
 
@@ -112,6 +122,14 @@ class GtkPortalPane:
 
     def reload(self) -> None:
         self._on_gtk(self._view.reload)
+
+    def _go_home(self, _button: Gtk.Button) -> None:
+        if self._view.get_uri() != self._portal_url or self._load_failed:
+            self._view.load_uri(self._portal_url)
+
+    def _update_history_buttons(self, *_change: object) -> None:
+        self._history_back.set_sensitive(self._view.can_go_back())
+        self._history_forward.set_sensitive(self._view.can_go_forward())
 
     def evaluate_js(self, script: str) -> object:
         return self._run_javascript(script, timeout_sec=5.0, await_promise=False)

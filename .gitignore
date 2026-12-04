@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.sqlite3
 *.db
+*.portal/
 .pytest_cache/
 dist/
 build/

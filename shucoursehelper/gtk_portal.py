@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from concurrent.futures import Future
+from pathlib import Path
 from threading import get_ident
 from typing import TypeVar
 from urllib.parse import urlsplit
@@ -14,20 +16,32 @@ gi.require_version("WebKit2", "4.1")
 
 from gi.repository import Gio, GLib, Gtk, WebKit2
 
-from .shu_bridge import JS_PATCH_NAVIGATION
+from .shu_bridge import JS_PATCH_NAVIGATION, restorable_portal_url
 
 _T = TypeVar("_T")
+_logger = logging.getLogger(__name__)
 
 
 class GtkPortalPane:
     """Keep the portal and the local workspace in separate views of one GTK window."""
 
-    def __init__(self, window: Gtk.Window, portal_url: str) -> None:
+    def __init__(self, window: Gtk.Window, portal_url: str, profile: Path) -> None:
         self.visible = False
         self._started = False
         self._load_failed = False
         self._gtk_thread = get_ident()
         self._portal_url = portal_url
+        self._last_page_file = profile / "last-page"
+        self._entry_url = self._restore_entry_url()
+
+        data_manager = WebKit2.WebsiteDataManager(
+            base_data_directory=str(profile / "website-data"),
+            base_cache_directory=str(profile / "cache"),
+        )
+        data_manager.set_persistent_credential_storage_enabled(False)
+        data_manager.get_cookie_manager().set_persistent_storage(
+            str(profile / "cookies.sqlite"), WebKit2.CookiePersistentStorage.SQLITE
+        )
 
         manager = WebKit2.UserContentManager()
         manager.add_script(WebKit2.UserScript.new(
@@ -38,7 +52,7 @@ class GtkPortalPane:
             None,
         ))
         self._view = WebKit2.WebView(
-            web_context=WebKit2.WebContext.new_ephemeral(),
+            web_context=WebKit2.WebContext.new_with_website_data_manager(data_manager),
             user_content_manager=manager,
         )
         self._view.connect("decide-policy", self._keep_navigation_in_pane)
@@ -79,7 +93,7 @@ class GtkPortalPane:
             if self.visible:
                 return
             if not self._started:
-                self._view.load_uri(self._portal_url)
+                self._view.load_uri(self._entry_url)
                 self._started = True
             self._stack.set_visible_child_name("portal")
             self.visible = True
@@ -164,6 +178,7 @@ class GtkPortalPane:
             self._load_status.set_text("正在加载教务…")
         elif event == WebKit2.LoadEvent.FINISHED and not self._load_failed:
             self._load_status.set_text("")
+            self._save_entry_url(self._view.get_uri() or "")
 
     def _on_load_failed(self, _view: WebKit2.WebView, _event: WebKit2.LoadEvent, _uri: str, _error: GLib.Error) -> bool:
         self._load_failed = True
@@ -173,3 +188,28 @@ class GtkPortalPane:
     def _on_web_process_terminated(self, _view: WebKit2.WebView, _reason: WebKit2.WebProcessTerminationReason) -> None:
         self._load_failed = True
         self._load_status.set_text("教务页已停止，可重新加载")
+
+    def _restore_entry_url(self) -> str:
+        try:
+            last_page = self._last_page_file.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return self._portal_url
+        except (OSError, UnicodeError):
+            _logger.warning("无法读取上次的教务页面")
+            return self._portal_url
+        return restorable_portal_url(self._portal_url, last_page) or self._portal_url
+
+    def _save_entry_url(self, page_url: str) -> None:
+        entry_url = restorable_portal_url(self._portal_url, page_url)
+        if entry_url is None or entry_url == self._entry_url:
+            return
+
+        try:
+            Gio.File.new_for_path(str(self._last_page_file)).replace_contents(
+                entry_url.encode("utf-8"), None, False,
+                Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, None,
+            )
+        except GLib.Error:
+            _logger.warning("无法保存上次的教务页面")
+        else:
+            self._entry_url = entry_url

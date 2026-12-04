@@ -1,0 +1,103 @@
+"""Assemble the Linux GTK desktop app and its Python dependencies as a .deb."""
+
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+PACKAGING = Path(__file__).resolve().parent
+PROJECT = PACKAGING.parents[1]
+PACKAGE = "shucoursehelper"
+
+
+def main() -> None:
+    metadata = tomllib.loads((PROJECT / "pyproject.toml").read_text(encoding="utf-8"))
+    version = f"{metadata['project']['version']}-1"
+    dist = PROJECT / "dist"
+    dist.mkdir(exist_ok=True)
+    artifact = dist / f"{PACKAGE}_{version}_all.deb"
+
+    with TemporaryDirectory(prefix=".deb-", dir=dist) as workdir:
+        work = Path(workdir)
+        stage = work / "root"
+        app_dir = stage / "usr/lib" / PACKAGE
+        vendor = app_dir / "vendor"
+        shutil.copytree(
+            PROJECT / PACKAGE,
+            app_dir / PACKAGE,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        shutil.copyfile(PROJECT / "run.py", app_dir / "run.py")
+
+        subprocess.run(
+            [
+                sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                "--no-deps", "--no-compile", "--require-hashes", "--target", str(vendor),
+                "-r", str(PACKAGING / "requirements.txt"),
+            ],
+            check=True,
+        )
+        # Linux GTK loads the JS bridge and Python modules. These assets target Windows and Android.
+        shutil.rmtree(vendor / "webview/lib")
+        shutil.rmtree(vendor / "bin", ignore_errors=True)
+        for record in vendor.glob("*.dist-info/RECORD"):
+            record.unlink()
+
+        launcher = stage / "usr/bin" / PACKAGE
+        launcher.parent.mkdir(parents=True)
+        shutil.copyfile(PACKAGING / PACKAGE, launcher)
+        applications = stage / "usr/share/applications"
+        applications.mkdir(parents=True)
+        desktop_name = f"{PACKAGE}.desktop"
+        shutil.copyfile(PACKAGING / desktop_name, applications / desktop_name)
+        docs = stage / "usr/share/doc" / PACKAGE
+        docs.mkdir(parents=True)
+        shutil.copyfile(PROJECT / "README.md", docs / "README.md")
+
+        notices = ["ShuCourseHelper application sources\n\nCopyright: ShuCourseHelper contributors"]
+        for name in ("pywebview", "bottle"):
+            license_path = next(vendor.glob(f"{name}-*.dist-info/licenses/LICENSE"))
+            notices.append(f"{name}\n\n{license_path.read_text(encoding='utf-8').strip()}")
+        proxy_license = (PACKAGING / "proxy-tools-LICENSE.txt").read_text(encoding="utf-8").strip()
+        notices.append(f"proxy_tools\n\n{proxy_license}")
+        (docs / "copyright").write_text("\n\n".join(notices) + "\n", encoding="utf-8")
+
+        metadata_dir = stage / "DEBIAN"
+        metadata_dir.mkdir()
+        installed_bytes = sum(path.stat().st_size for path in (stage / "usr").rglob("*") if path.is_file())
+        (metadata_dir / "control").write_text(
+            f"Package: {PACKAGE}\n"
+            f"Version: {version}\n"
+            "Section: education\n"
+            "Priority: optional\n"
+            "Architecture: all\n"
+            "Maintainer: ShuCourseHelper <packaging@shucoursehelper.invalid>\n"
+            f"Installed-Size: {(installed_bytes + 1023) // 1024}\n"
+            "Depends: python3 (>= 3.10), python3-gi, python3-typing-extensions, "
+            "gir1.2-gtk-3.0, gir1.2-webkit2-4.1 (>= 2.40), ca-certificates\n"
+            "Recommends: fonts-noto-cjk\n"
+            "Description: Shanghai University course planning assistant\n"
+            " Preview weekly schedules and course conflicts, with an embedded portal\n"
+            " for signing in and importing classes. Uses GTK and WebKitGTK.\n",
+            encoding="utf-8",
+        )
+        for path in stage.rglob("*"):
+            path.chmod(0o755 if path.is_dir() else 0o644)
+        stage.chmod(0o755)
+        launcher.chmod(0o755)
+
+        pending_artifact = work / artifact.name
+        subprocess.run(
+            ["dpkg-deb", "--root-owner-group", "--build", str(stage), str(pending_artifact)],
+            check=True,
+        )
+        pending_artifact.replace(artifact)
+
+    print(artifact)
+
+
+if __name__ == "__main__":
+    main()

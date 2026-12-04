@@ -1,12 +1,41 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 SHU_PORTAL_URL = "https://jwxt.shu.edu.cn/"
 SHU_XK_PATH_KEYWORD = "zzxkyzb_cxZzxkYzbIndex.html"
+_COURSE_SELECTION_PATH = f"/jwglxt/xsxk/{SHU_XK_PATH_KEYWORD}"
+
+
+def restorable_portal_url(portal_url: str, page_url: str) -> str | None:
+    """Return a read-only portal entry URL with only the course module identifier."""
+    try:
+        portal = urlsplit(portal_url)
+        page = urlsplit(page_url)
+    except ValueError:
+        return None
+
+    if portal.scheme not in {"http", "https"} or not portal.netloc:
+        return None
+    if (page.scheme, page.netloc) != (portal.scheme, portal.netloc):
+        return None
+
+    path = page.path or "/"
+    if path not in {portal.path or "/", _COURSE_SELECTION_PATH}:
+        return None
+
+    query = ""
+    if path == _COURSE_SELECTION_PATH:
+        modules = parse_qs(page.query).get("gnmkdm", [])
+        if len(modules) == 1 and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", modules[0]):
+            query = urlencode({"gnmkdm": modules[0]})
+    return urlunsplit((portal.scheme, portal.netloc, path, query, ""))
+
 
 # Injected on SHU portal loads so target="_blank" / window.open stays inside the embedded WebView.
 JS_PATCH_NAVIGATION = r"""

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ShuCourseHelper
+Name[zh_CN]=上大选课助手
+Comment=Preview Shanghai University course schedules
+Comment[zh_CN]=预览上海大学选课课表
+Exec=shucoursehelper
+TryExec=shucoursehelper
+Icon=x-office-calendar
+Terminal=false
+Categories=Education;

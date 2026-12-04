@@ -19,6 +19,9 @@ def launch_app(db_path: Path | None = None, debug: bool = False) -> None:
 
     storage = CourseStorage(db_path or DEFAULT_DB)
     api = HelperAPI(storage=storage)
+    database = storage.db_path.resolve()
+    portal_profile = database.with_name(f"{database.name}.portal")
+    portal_profile.mkdir(mode=0o700, exist_ok=True)
 
     main_window = webview.create_window(
         title="ShuCourseHelper · 上海大学本研一体化选课助手",
@@ -51,7 +54,7 @@ def launch_app(db_path: Path | None = None, debug: bool = False) -> None:
     )
 
     def mount_portal() -> bool:
-        api.attach_portal(GtkPortalPane(main_window.native, SHU_PORTAL_URL))
+        api.attach_portal(GtkPortalPane(main_window.native, SHU_PORTAL_URL, portal_profile))
         return GLib.SOURCE_REMOVE
 
     def attach_portal() -> None:

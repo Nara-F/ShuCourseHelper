@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShuCourseHelper · 上海大学本研一体化选课助手</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-logo">SHU</span>
+        <div>
+          <div class="brand-title">ShuCourseHelper</div>
+          <div class="brand-sub">本研一体化选课课表预览与排列助手</div>
+        </div>
+      </div>
+
+      <div class="mode-switch" role="tablist" aria-label="选课轮次模式">
+        <button id="btn-mode-round1" class="mode-btn active" data-mode="round1">一轮选课模式</button>
+        <button id="btn-mode-round2" class="mode-btn" data-mode="round2">二轮选课模式</button>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="portal-status-pill" class="status-pill offline" title="点击检测教务窗口登录状态">
+          <span class="dot"></span>
+          <span id="portal-status-text">教务未登录</span>
+        </div>
+        <button id="btn-toggle-portal" class="btn btn-secondary">🌐 打开教务登录窗</button>
+        <button id="btn-refresh-bd" class="btn btn-secondary" title="串行限速刷新已导入课程的实时分档人数明细">↻ 刷新明细</button>
+        <button id="btn-open-import" class="btn btn-primary">＋ 导入课程</button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- Left: Timetable Stage -->
+      <section class="timetable-stage">
+        <div class="stage-bar">
+          <div class="stage-bar-left">
+            <span id="view-indicator" class="view-badge">📋 全部预导入课表（含重叠）</span>
+            <button id="btn-exit-preview" class="btn btn-xs btn-warning hidden">✕ 退出排列预览</button>
+            <div id="summary-chips" class="summary-chips"></div>
+          </div>
+          <div class="stage-bar-right">
+            <button id="btn-load-demo" class="btn btn-xs btn-ghost" title="载入离线示例课程以体验重叠课表与排列算法">加载示例</button>
+            <button id="btn-clear-all" class="btn btn-xs btn-ghost-danger">清空课表</button>
+          </div>
+        </div>
+
+        <div class="timetable-legend">
+          <span><i class="swatch swatch-must"></i> 特别想要</span>
+          <span><i class="swatch swatch-normal"></i> 一般（默认）</span>
+          <span><i class="swatch swatch-optional"></i> 可灵活丢弃</span>
+          <span><i class="swatch swatch-conflict"></i> 时间重叠</span>
+          <span><i class="swatch swatch-same-kch"></i> 同课程号重叠</span>
+          <span class="legend-formula">概率公式：p = (总名额 - 高年级名额 - 预置已选名额) / 培养方案已选人数</span>
+        </div>
+
+        <div class="timetable-scroll">
+          <div class="timetable-grid" id="timetable-grid">
+            <!-- Rendered by app.js -->
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Sidebar (Arrangements / Pool / Round 2) -->
+      <aside class="sidebar">
+        <div class="sidebar-tabs" id="sidebar-tabs">
+          <button id="tab-arrangements" class="tab-btn active" data-tab="arrangements">✨ 选课排列建议 <span id="badge-arr-count" class="count-badge">0</span></button>
+          <button id="tab-pool" class="tab-btn" data-tab="pool">📚 已导入课程 <span id="badge-pool-count" class="count-badge">0</span></button>
+          <button id="tab-round2" class="tab-btn hidden" data-tab="round2">⏱ 二轮概览</button>
+        </div>
+
+        <!-- Tab 1: Round 1 Arrangements -->
+        <div id="pane-arrangements" class="tab-pane active">
+          <div class="pane-hint">
+            自动生成<strong>尽可能多的不重叠课程</strong>排列（时间重叠或<strong>课程号相同</strong>均视为重叠）：优先纳入<strong>特别想要</strong>的课程，再按总课程数与可行性概率降序排列。
+          </div>
+          <div id="arrangements-list" class="card-list"></div>
+        </div>
+
+        <!-- Tab 2: Imported Course Pool -->
+        <div id="pane-pool" class="tab-pane">
+          <div class="pool-filter-bar">
+            <input id="pool-search" class="input" type="text" placeholder="过滤课程名 / 课程号 / 教师..." />
+            <select id="pool-desire-filter" class="select">
+              <option value="ALL">全部想要程度</option>
+              <option value="must">特别想要</option>
+              <option value="normal">一般</option>
+              <option value="optional">可灵活丢弃</option>
+            </select>
+          </div>
+          <div id="pool-list" class="card-list"></div>
+        </div>
+
+        <!-- Tab 3: Round 2 Reserved Mode -->
+        <div id="pane-round2" class="tab-pane">
+          <div class="round2-banner">
+            <div class="round2-title">⏱ 二轮选课模式（已预留）</div>
+            <p>二轮模式<strong>不生成排列建议</strong>，完整保留课表预览、重叠可视化、教务信息抓取与课程预导入功能。</p>
+            <p class="muted">下方展示各预导入教学班的实时余量参考（容量 − 实时总计），后续可扩展二轮专属捡漏提醒等能力。</p>
+          </div>
+          <div id="round2-list" class="card-list"></div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Toast Container -->
+    <div id="toast-box" class="toast-box"></div>
+  </div>
+
+  <!-- Modal: Import Courses -->
+  <div id="modal-import" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3>＋ 导入预选课程（仅导入课表，不实际选课）</h3>
+        <button class="icon-btn" data-close="modal-import">✕</button>
+      </div>
+      <div class="modal-tabs">
+        <button class="mtab-btn active" data-mtab="live-search">🔍 教务实时搜索爬取</button>
+        <button class="mtab-btn" data-mtab="page-scan">📄 抓取教务窗口当前页</button>
+        <button class="mtab-btn" data-mtab="manual">✍️ 手动录入（离线可用）</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Subtab 1: Live Search -->
+        <div id="mtab-live-search" class="mtab-pane active">
+          <div class="form-row">
+            <input id="imp-search-kw" class="input flex-1" type="text" placeholder="输入课程号（如 GBK2000006）、课程名或教师姓名..." />
+            <label class="checkbox-inline">
+              <input id="imp-fetch-bd" type="checkbox" checked /> 同步爬取人数明细
+            </label>
+            <label class="inline-field">
+              间隔(ms)
+              <input id="imp-delay" class="input input-sm" type="number" value="350" min="200" max="3000" step="50" />
+            </label>
+            <button id="btn-do-live-search" class="btn btn-primary">搜索并爬取</button>
+          </div>
+          <div class="import-toolbar">
+            <label class="checkbox-inline"><input id="imp-check-all" type="checkbox" /> 全选</label>
+            <label class="inline-field">
+              批量想要程度：
+              <select id="imp-batch-desire" class="select">
+                <option value="must">特别想要</option>
+                <option value="normal" selected>一般（默认）</option>
+                <option value="optional">可灵活丢弃</option>
+              </select>
+            </label>
+            <span id="imp-search-status" class="muted">请先打开教务窗口完成登录并进入“本研一体化选课”。</span>
+          </div>
+          <div id="imp-live-results" class="import-results"></div>
+        </div>
+
+        <!-- Subtab 2: Page Scan -->
+        <div id="mtab-page-scan" class="mtab-pane">
+          <div class="form-row">
+            <label class="checkbox-inline">
+              <input id="scan-fetch-bd" type="checkbox" checked /> 同步爬取各班实时人数明细
+            </label>
+            <button id="btn-do-page-scan" class="btn btn-primary">📄 扫描教务窗口当前展开的教学班</button>
+            <button id="btn-scan-selected" class="btn btn-secondary">📥 导入教务已选课程</button>
+          </div>
+          <div class="import-toolbar">
+            <label class="checkbox-inline"><input id="scan-check-all" type="checkbox" /> 全选</label>
+            <label class="inline-field">
+              批量想要程度：
+              <select id="scan-batch-desire" class="select">
+                <option value="must">特别想要</option>
+                <option value="normal" selected>一般（默认）</option>
+                <option value="optional">可灵活丢弃</option>
+              </select>
+            </label>
+            <span id="scan-status" class="muted">可将教务窗口中已展开的教学班直接导入课表。</span>
+          </div>
+          <div id="imp-scan-results" class="import-results"></div>
+        </div>
+
+        <!-- Subtab 3: Manual -->
+        <div id="mtab-manual" class="mtab-pane">
+          <div class="manual-grid">
+            <label>课程号 *<input id="man-kch" class="input" placeholder="如 GBK2000006" /></label>
+            <label>课程名称 *<input id="man-kcmc" class="input" placeholder="如 数据结构" /></label>
+            <label>教学班名称<input id="man-jxbmc" class="input" placeholder="如 数据结构-0001" /></label>
+            <label>教师姓名<input id="man-teacher" class="input" placeholder="如 李培莹" /></label>
+            <label>校区<input id="man-campus" class="input" placeholder="如 宝山主区" value="宝山主区" /></label>
+            <label>学分<input id="man-credits" class="input" type="number" step="0.5" value="3.0" /></label>
+            <label class="span-2">上课时间 *（支持多行）
+              <textarea id="man-schedule" class="input" rows="2" placeholder="星期一第1-2节{1-16周}&#10;星期三第1-2节{1-8周}"></textarea>
+            </label>
+            <label>总名额（课容量）<input id="man-cap" class="input" type="number" value="100" /></label>
+            <label>预置已选名额<input id="man-preset" class="input" type="number" value="20" /></label>
+            <label>高年级名额<input id="man-senior" class="input" type="number" value="10" /></label>
+            <label>培养方案已选人数<input id="man-plan" class="input" type="number" value="50" /></label>
+            <label class="span-2">想要程度
+              <select id="man-desire" class="select">
+                <option value="must">特别想要</option>
+                <option value="normal" selected>一般（默认）</option>
+                <option value="optional">可灵活丢弃</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-row" style="margin-top:12px;justify-content:flex-end">
+            <button id="btn-manual-add" class="btn btn-primary">确认导入到课表</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer" id="import-modal-footer">
+        <span id="import-selected-count" class="muted">已勾选 0 个教学班</span>
+        <div>
+          <button class="btn btn-secondary" data-close="modal-import">关闭</button>
+          <button id="btn-confirm-import" class="btn btn-primary">导入所选教学班</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Course Detail -->
+  <div id="modal-detail" class="modal-backdrop hidden">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h3 id="detail-title">课程详情</h3>
+        <button class="icon-btn" data-close="modal-detail">✕</button>
+      </div>
+      <div class="modal-body" id="detail-body"></div>
+      <div class="modal-footer">
+        <button id="btn-detail-delete" class="btn btn-danger">从预导入课表移除</button>
+        <button class="btn btn-secondary" data-close="modal-detail">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: One-Click Apply Diff & Execution -->
+  <div id="modal-apply" class="modal-backdrop hidden">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h3 id="apply-title">🚀 一键选取排列确认（高可用串行模式）</h3>
+        <button class="icon-btn" data-close="modal-apply">✕</button>
+      </div>
+      <div class="modal-body" id="apply-body"></div>
+      <div class="modal-footer" id="apply-footer">
+        <label class="inline-field" style="margin-right:auto">
+          步间间隔(ms)
+          <input id="apply-delay" class="input input-sm" type="number" value="1000" min="600" max="4000" step="100" />
+        </label>
+        <button class="btn btn-secondary" data-close="modal-apply">取消</button>
+        <button id="btn-confirm-apply" class="btn btn-primary">确认执行退课与选课</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

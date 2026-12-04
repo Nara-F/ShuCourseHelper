@@ -1,0 +1,688 @@
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from typing import Any
+
+from .models import Breakdown, CourseClass, DesireLevel
+from .probability import compute_course_probability
+from .recommender import generate_arrangements
+from .schedule_parser import classes_conflict, parse_schedule, slots_conflict
+from .shu_bridge import ShuPortalBridge
+from .storage import CourseStorage
+
+
+def build_demo_courses() -> list[CourseClass]:
+    """Realistic SHU-style sample courses with overlaps & same-course candidates for offline preview."""
+    return [
+        CourseClass(
+            jxb_id="DEMO_GBK_0001",
+            kch_id="GBK2000006",
+            kcmc="毛泽东思想和中国特色社会主义理论体系概论",
+            jxbmc="毛泽东思想和中国特色社会主义理论体系概论-0001",
+            credits=3.0,
+            teacher="徐海峰",
+            teacher_title="教授",
+            teacher_id="10010001",
+            schedule_text="星期一第1-2节{1-16周}\n星期三第1-2节{1-8周}",
+            campus="宝山主区",
+            college="马克思主义学院",
+            capacity=135,
+            ref_enrolled=131,
+            desire=DesireLevel.MUST.value,
+            breakdown=Breakdown(
+                preset_count=72,
+                plan_count=38,
+                senior_count=20,
+                other_count=1,
+                total_real=131,
+                my_tier="培养方案已选人数",
+                tiers=[
+                    {"label": "预置已选人数", "count": 72, "is_mine": False},
+                    {"label": "培养方案已选人数", "count": 38, "is_mine": True},
+                    {"label": "高年级已选人数", "count": 20, "is_mine": False},
+                    {"label": "其他已选人数", "count": 1, "is_mine": False},
+                ],
+                fetched_at="demo",
+            ),
+            source="demo",
+        ),
+        CourseClass(
+            jxb_id="DEMO_GBK_0004",
+            kch_id="GBK2000006",
+            kcmc="毛泽东思想和中国特色社会主义理论体系概论",
+            jxbmc="毛泽东思想和中国特色社会主义理论体系概论-0004",
+            credits=3.0,
+            teacher="冯君妍",
+            teacher_title="讲师",
+            teacher_id="10010004",
+            schedule_text="星期一第5-6节{1-16周}\n星期三第5-6节{1-8周}",
+            campus="宝山主区",
+            college="马克思主义学院",
+            capacity=135,
+            ref_enrolled=48,
+            desire=DesireLevel.MUST.value,
+            breakdown=Breakdown(
+                preset_count=20,
+                plan_count=22,
+                senior_count=6,
+                other_count=0,
+                total_real=48,
+                my_tier="培养方案已选人数",
+                tiers=[
+                    {"label": "预置已选人数", "count": 20, "is_mine": False},
+                    {"label": "培养方案已选人数", "count": 22, "is_mine": True},
+                    {"label": "高年级已选人数", "count": 6, "is_mine": False},
+                    {"label": "其他已选人数", "count": 0, "is_mine": False},
+                ],
+                fetched_at="demo",
+            ),
+            source="demo",
+        ),
+        CourseClass(
+            jxb_id="DEMO_DS_0001",
+            kch_id="JBK1235005",
+            kcmc="数据结构",
+            jxbmc="数据结构-0001",
+            credits=5.0,
+            teacher="李培莹",
+            teacher_title="讲师",
+            teacher_id="10020001",
+            schedule_text="星期二第3-4节{1-16周}\n星期四第1-2节{1-16周}",
+            campus="宝山主区",
+            college="计算机工程与科学学院",
+            capacity=100,
+            ref_enrolled=86,
+            desire=DesireLevel.MUST.value,
+            breakdown=Breakdown(
+                preset_count=45,
+                plan_count=32,
+                senior_count=9,
+                other_count=0,
+                total_real=86,
+                my_tier="培养方案已选人数",
+                tiers=[
+                    {"label": "预置已选人数", "count": 45, "is_mine": False},
+                    {"label": "培养方案已选人数", "count": 32, "is_mine": True},
+                    {"label": "高年级已选人数", "count": 9, "is_mine": False},
+                    {"label": "其他已选人数", "count": 0, "is_mine": False},
+                ],
+                fetched_at="demo",
+            ),
+            source="demo",
+        ),
+        CourseClass(
+            jxb_id="DEMO_CO_0002",
+            kch_id="JBK1235003",
+            kcmc="计算机组成原理",
+            jxbmc="计算机组成原理-0002",
+            credits=3.0,
+            teacher="张远健",
+            teacher_title="讲师",
+            teacher_id="10020002",
+            schedule_text="星期一第5-6节{1-16周}\n星期五第1-2节{9-16周}",
+            campus="宝山主区",
+            college="计算机工程与科学学院",
+            capacity=90,
+            ref_enrolled=88,
+            desire=DesireLevel.NORMAL.value,
+            breakdown=Breakdown(
+                preset_count=40,
+                plan_count=40,
+                senior_count=8,
+                other_count=0,
+                total_real=88,
+                my_tier="培养方案已选人数",
+                tiers=[
+                    {"label": "预置已选人数", "count": 40, "is_mine": False},
+                    {"label": "培养方案已选人数", "count": 40, "is_mine": True},
+                    {"label": "高年级已选人数", "count": 8, "is_mine": False},
+                    {"label": "其他已选人数", "count": 0, "is_mine": False},
+                ],
+                fetched_at="demo",
+            ),
+            source="demo",
+        ),
+        CourseClass(
+            jxb_id="DEMO_AI_0001",
+            kch_id="XBK1235099",
+            kcmc="人工智能导论",
+            jxbmc="人工智能导论-0001",
+            credits=2.0,
+            teacher="陈明",
+            teacher_title="副教授",
+            teacher_id="10030001",
+            schedule_text="星期一第1-2节{1-16周}",
+            campus="宝山主区",
+            college="计算机工程与科学学院",
+            capacity=80,
+            ref_enrolled=95,
+            desire=DesireLevel.NORMAL.value,
+            breakdown=Breakdown(
+                preset_count=10,
+                plan_count=65,
+                senior_count=20,
+                other_count=0,
+                total_real=95,
+                my_tier="培养方案已选人数",
+                tiers=[
+                    {"label": "预置已选人数", "count": 10, "is_mine": False},
+                    {"label": "培养方案已选人数", "count": 65, "is_mine": True},
+                    {"label": "高年级已选人数", "count": 20, "is_mine": False},
+                    {"label": "其他已选人数", "count": 0, "is_mine": False},
+                ],
+                fetched_at="demo",
+            ),
+            source="demo",
+        ),
+        CourseClass(
+            jxb_id="DEMO_ART_0001",
+            kch_id="TBK0001201",
+            kcmc="现代电影赏析",
+            jxbmc="现代电影赏析-0001",
+            credits=2.0,
+            teacher="林艺",
+            teacher_title="讲师",
+            teacher_id="10040001",
+            schedule_text="星期三第9-11节{1-16周}",
+            campus="宝山主区",
+            college="上海电影学院",
+            capacity=120,
+            ref_enrolled=142,
+            desire=DesireLevel.OPTIONAL.value,
+            breakdown=Breakdown(
+                preset_count=0,
+                plan_count=92,
+                senior_count=50,
+                other_count=0,
+                total_real=142,
+                my_tier="培养方案已选人数",
+                tiers=[
+                    {"label": "预置已选人数", "count": 0, "is_mine": False},
+                    {"label": "培养方案已选人数", "count": 92, "is_mine": True},
+                    {"label": "高年级已选人数", "count": 50, "is_mine": False},
+                    {"label": "其他已选人数", "count": 0, "is_mine": False},
+                ],
+                fetched_at="demo",
+            ),
+            source="demo",
+        ),
+    ]
+
+
+class HelperAPI:
+    """pywebview JS-Python API exposed to the main GUI window."""
+
+    def __init__(self, storage: CourseStorage, portal_window: Any | None = None) -> None:
+        self.storage = storage
+        self.portal_window = portal_window
+        self.bridge = ShuPortalBridge(portal_window) if portal_window is not None else None
+        self._busy_lock = threading.Lock()
+        self._portal_visible = False
+
+    def attach_portal_window(self, portal_window: Any) -> None:
+        self.portal_window = portal_window
+        self.bridge = ShuPortalBridge(portal_window)
+
+    # -------------------------
+    # Mode & Settings
+    # -------------------------
+    def get_app_state(self) -> dict[str, Any]:
+        mode = self.storage.get_setting("selection_mode", "round1")
+        if mode not in ("round1", "round2"):
+            mode = "round1"
+        courses = self.storage.list_courses()
+        enriched = self._enrich_courses(courses)
+        arrangements = []
+        if mode == "round1":
+            arrangements = [a.to_dict() for a in generate_arrangements(courses, max_results=50)]
+        return {
+            "mode": mode,
+            "portal_visible": self._portal_visible,
+            "courses": enriched,
+            "arrangements": arrangements,
+        }
+
+    def set_mode(self, mode: str) -> dict[str, Any]:
+        clean_mode = "round2" if mode == "round2" else "round1"
+        self.storage.set_setting("selection_mode", clean_mode)
+        return self.get_app_state()
+
+    # -------------------------
+    # Portal Window Controls
+    # -------------------------
+    def show_portal_window(self) -> dict[str, Any]:
+        if not self.portal_window:
+            return {"ok": False, "error": "教务 WebView 窗口未初始化"}
+        try:
+            self.portal_window.show()
+            self._portal_visible = True
+            return {"ok": True, "portal_visible": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def hide_portal_window(self) -> dict[str, Any]:
+        if not self.portal_window:
+            return {"ok": False, "error": "教务 WebView 窗口未初始化"}
+        try:
+            self.portal_window.hide()
+            self._portal_visible = False
+            return {"ok": True, "portal_visible": False}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def toggle_portal_window(self) -> dict[str, Any]:
+        return self.hide_portal_window() if self._portal_visible else self.show_portal_window()
+
+    def get_portal_status(self) -> dict[str, Any]:
+        if not self.bridge:
+            return {"connected": False, "ready": False, "error": "教务窗口未启动"}
+        status = self.bridge.get_status()
+        status["portal_visible"] = self._portal_visible
+        return status
+
+    def reload_portal(self) -> dict[str, Any]:
+        if not self.bridge:
+            return {"ok": False, "error": "教务窗口未启动"}
+        self.bridge.reload_portal()
+        return {"ok": True}
+
+    # -------------------------
+    # Live Read-Only Crawling & Assisted Import
+    # -------------------------
+    def search_live_courses(
+        self,
+        keyword: str,
+        fetch_breakdowns: bool = True,
+        delay_ms: int = 350,
+    ) -> dict[str, Any]:
+        if not self.bridge:
+            return {"ok": False, "error": "教务窗口未就绪"}
+        try:
+            res = self.bridge.search_courses(keyword, max_courses=8)
+            raw_classes = res.get("classes") or []
+            delay_s = max(0.2, min(3.0, (delay_ms or 350) / 1000.0))
+
+            enriched_candidates = []
+            for idx, item in enumerate(raw_classes):
+                course = CourseClass.from_dict(item)
+                if fetch_breakdowns and course.kch_id and course.jxb_id:
+                    try:
+                        bd_dict = self.bridge.fetch_breakdown(course.kch_id, course.jxb_id)
+                        course.breakdown = Breakdown.from_dict(bd_dict)
+                    except Exception:
+                        course.breakdown = None
+                    if idx < len(raw_classes) - 1:
+                        time.sleep(delay_s)
+
+                prob = compute_course_probability(course)
+                slots = [s.to_dict() for s in parse_schedule(course.schedule_text)]
+                enriched_candidates.append(
+                    {
+                        **course.to_dict(),
+                        "slots": slots,
+                        "probability": prob.to_dict(),
+                    }
+                )
+
+            return {
+                "ok": True,
+                "courses": res.get("courses") or [],
+                "candidates": enriched_candidates,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def scan_portal_page(self, fetch_breakdowns: bool = True, delay_ms: int = 350) -> dict[str, Any]:
+        if not self.bridge:
+            return {"ok": False, "error": "教务窗口未就绪"}
+        try:
+            raw_classes = self.bridge.scan_visible_page()
+            delay_s = max(0.2, min(3.0, (delay_ms or 350) / 1000.0))
+            candidates = []
+            for idx, item in enumerate(raw_classes):
+                course = CourseClass.from_dict(item)
+                if fetch_breakdowns and course.kch_id and course.jxb_id:
+                    try:
+                        bd_dict = self.bridge.fetch_breakdown(course.kch_id, course.jxb_id)
+                        course.breakdown = Breakdown.from_dict(bd_dict)
+                    except Exception:
+                        course.breakdown = None
+                    if idx < len(raw_classes) - 1:
+                        time.sleep(delay_s)
+                prob = compute_course_probability(course)
+                slots = [s.to_dict() for s in parse_schedule(course.schedule_text)]
+                candidates.append(
+                    {
+                        **course.to_dict(),
+                        "slots": slots,
+                        "probability": prob.to_dict(),
+                    }
+                )
+            return {"ok": True, "candidates": candidates}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def fetch_live_selected(self) -> dict[str, Any]:
+        if not self.bridge:
+            return {"ok": False, "error": "教务窗口未就绪", "selected": []}
+        try:
+            selected = self.bridge.fetch_selected_courses()
+            return {"ok": True, "selected": selected}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "selected": []}
+
+    def refresh_pool_breakdowns(self, delay_ms: int = 380) -> dict[str, Any]:
+        if not self.bridge:
+            return {"ok": False, "error": "教务窗口未就绪"}
+        courses = self.storage.list_courses()
+        delay_s = max(0.2, min(3.0, (delay_ms or 380) / 1000.0))
+        updated = 0
+        failed: list[dict[str, str]] = []
+
+        for idx, c in enumerate(courses):
+            if not c.kch_id or not c.jxb_id or c.source == "demo":
+                continue
+            try:
+                bd_dict = self.bridge.fetch_breakdown(c.kch_id, c.jxb_id)
+                bd = Breakdown.from_dict(bd_dict)
+                if bd:
+                    self.storage.update_breakdown(c.jxb_id, bd)
+                    updated += 1
+            except Exception as exc:
+                failed.append({"jxb_id": c.jxb_id, "jxbmc": c.jxbmc, "error": str(exc)})
+            if idx < len(courses) - 1:
+                time.sleep(delay_s)
+
+        return {
+            "ok": True,
+            "updated": updated,
+            "failed": failed,
+            "state": self.get_app_state(),
+        }
+
+    # -------------------------
+    # Course Pool Management
+    # -------------------------
+    def import_courses(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        imported = 0
+        for raw in items or []:
+            if not raw.get("jxb_id"):
+                raw = {**raw, "jxb_id": f"MANUAL_{uuid.uuid4().hex[:10]}"}
+            course = CourseClass.from_dict(raw)
+            if not course.kcmc and course.jxbmc:
+                course.kcmc = course.jxbmc
+            self.storage.upsert_course(course)
+            imported += 1
+        return {"ok": True, "imported": imported, "state": self.get_app_state()}
+
+    def update_desire(self, jxb_id: str, desire: str, sync_same_course: bool = False) -> dict[str, Any]:
+        ok = self.storage.update_desire(jxb_id, desire, sync_same_course=sync_same_course)
+        return {"ok": ok, "state": self.get_app_state()}
+
+    def delete_course(self, jxb_id: str) -> dict[str, Any]:
+        ok = self.storage.delete_course(jxb_id)
+        return {"ok": ok, "state": self.get_app_state()}
+
+    def clear_courses(self) -> dict[str, Any]:
+        removed = self.storage.clear_courses()
+        return {"ok": True, "removed": removed, "state": self.get_app_state()}
+
+    def load_demo_data(self) -> dict[str, Any]:
+        for c in build_demo_courses():
+            self.storage.upsert_course(c)
+        return {"ok": True, "state": self.get_app_state()}
+
+    # -------------------------
+    # High-Availability One-Click Arrangement Apply
+    # -------------------------
+    def _build_apply_plan(self, target_courses: list[CourseClass], live_selected: list[dict[str, Any]]) -> dict[str, Any]:
+        target_by_jxb = {c.jxb_id: c for c in target_courses}
+        target_kch_set = {c.kch_id for c in target_courses if c.kch_id}
+        target_slots = {c.jxb_id: parse_schedule(c.schedule_text) for c in target_courses}
+
+        keep: list[dict[str, Any]] = []
+        to_drop: list[dict[str, Any]] = []
+        kept_jxb_ids: set[str] = set()
+
+        for sel in live_selected:
+            sel_jxb = sel.get("jxb_id") or ""
+            sel_kch = sel.get("kch_id") or ""
+            if sel_jxb in target_by_jxb:
+                kept_jxb_ids.add(sel_jxb)
+                keep.append(sel)
+                continue
+
+            reasons: list[str] = []
+            if sel_kch and sel_kch in target_kch_set:
+                reasons.append("同课程号更换教学班")
+
+            sel_slots = parse_schedule(sel.get("schedule_text") or "")
+            conflict_names: list[str] = []
+            for tc in target_courses:
+                if slots_conflict(sel_slots, target_slots[tc.jxb_id]):
+                    conflict_names.append(tc.kcmc or tc.jxbmc)
+            if conflict_names:
+                reasons.append("时间冲突: " + "、".join(dict.fromkeys(conflict_names)))
+
+            if reasons:
+                to_drop.append(
+                    {
+                        **sel,
+                        "reasons": reasons,
+                    }
+                )
+
+        # Enroll in priority order: MUST first, then NORMAL, then OPTIONAL
+        to_enroll_objs = [c for c in target_courses if c.jxb_id not in kept_jxb_ids]
+        to_enroll_objs.sort(key=lambda c: c.normalized_desire().rank, reverse=True)
+        to_enroll = [
+            {
+                **c.to_dict(),
+                "probability": compute_course_probability(c).to_dict(),
+            }
+            for c in to_enroll_objs
+        ]
+
+        return {
+            "keep": keep,
+            "to_drop": to_drop,
+            "to_enroll": to_enroll,
+            "has_preset_drop": any(bool(d.get("is_preset")) for d in to_drop),
+        }
+
+    def preview_apply_arrangement(self, jxb_ids: list[str]) -> dict[str, Any]:
+        if not self.bridge:
+            return {"ok": False, "error": "教务窗口未就绪"}
+        target_courses = [c for c in self.storage.list_courses() if c.jxb_id in set(jxb_ids)]
+        if not target_courses:
+            return {"ok": False, "error": "未找到该排列对应的课程"}
+        if any(c.source == "demo" for c in target_courses):
+            return {"ok": False, "error": "该排列包含离线示例课程，无法提交到真实教务系统"}
+
+        try:
+            live_selected = self.bridge.fetch_selected_courses()
+            plan = self._build_apply_plan(target_courses, live_selected)
+            return {"ok": True, "plan": plan}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def execute_apply_arrangement(self, jxb_ids: list[str], delay_ms: int = 1000) -> dict[str, Any]:
+        """
+        High-availability serial execution of an arrangement:
+        1. Re-fetch live selected courses and compute fresh drop/enroll diff.
+        2. Drop conflicting (same kch_id or overlapping time) courses serially with retry on transient failures.
+        3. Wait briefly, refresh do_jxb_id for each target class, then enroll serially in priority order.
+        """
+        if not self.bridge:
+            return {"ok": False, "error": "教务窗口未就绪"}
+        if not self._busy_lock.acquire(blocking=False):
+            return {"ok": False, "error": "已有选退课任务正在执行，请等待完成"}
+
+        try:
+            target_courses = [c for c in self.storage.list_courses() if c.jxb_id in set(jxb_ids)]
+            if not target_courses:
+                return {"ok": False, "error": "未找到该排列对应的课程"}
+            if any(c.source == "demo" for c in target_courses):
+                return {"ok": False, "error": "包含示例课程，禁止提交到真实教务"}
+
+            live_selected = self.bridge.fetch_selected_courses()
+            plan = self._build_apply_plan(target_courses, live_selected)
+            delay_s = max(0.6, min(4.0, (delay_ms or 1000) / 1000.0))
+
+            logs: list[dict[str, Any]] = []
+            drop_failures = 0
+            enroll_failures = 0
+
+            # Phase 1: Drop conflicting / same-kch courses serially
+            for idx, d in enumerate(plan["to_drop"]):
+                kch_id = d.get("kch_id") or ""
+                do_jxb_id = d.get("do_jxb_id") or d.get("jxb_id") or ""
+                name = d.get("jxbmc") or d.get("kcmc") or kch_id
+                res = self._call_with_retry(
+                    lambda: self.bridge.drop_course(kch_id, do_jxb_id),
+                    retries=2,
+                    backoff_s=1.5,
+                )
+                ok = bool(res.get("ok"))
+                if not ok:
+                    drop_failures += 1
+                logs.append(
+                    {
+                        "phase": "drop",
+                        "kch_id": kch_id,
+                        "jxb_id": d.get("jxb_id"),
+                        "name": name,
+                        "ok": ok,
+                        "msg": res.get("msg") or "",
+                        "reasons": d.get("reasons") or [],
+                    }
+                )
+                if idx < len(plan["to_drop"]) - 1:
+                    time.sleep(delay_s)
+
+            # Settle between drop and enroll phases
+            if plan["to_drop"] and plan["to_enroll"]:
+                time.sleep(1.0)
+
+            # Phase 2: Enroll target courses serially (refreshing do_jxb_id for high availability)
+            for idx, e in enumerate(plan["to_enroll"]):
+                kch_id = e.get("kch_id") or ""
+                jxb_id = e.get("jxb_id") or ""
+                do_jxb_id = e.get("do_jxb_id") or jxb_id
+                kcmc = e.get("kcmc") or e.get("jxbmc") or ""
+                kklxdm = e.get("kklxdm") or ""
+                xkkz_id = e.get("xkkz_id") or ""
+                cxbj = e.get("cxbj") or "0"
+                xxkbj = e.get("xxkbj") or "0"
+
+                # Best-effort refresh of do_jxb_id from live server before submitting
+                try:
+                    fresh = self.bridge.resolve_fresh_do_jxb_id(kch_id, jxb_id)
+                    if fresh:
+                        do_jxb_id = fresh.get("do_jxb_id") or do_jxb_id
+                        kklxdm = fresh.get("kklxdm") or kklxdm
+                        xkkz_id = fresh.get("xkkz_id") or xkkz_id
+                        cxbj = fresh.get("cxbj") or cxbj
+                        xxkbj = fresh.get("xxkbj") or xxkbj
+                except Exception:
+                    pass
+
+                res = self._call_with_retry(
+                    lambda: self.bridge.enroll_course(
+                        kch_id=kch_id,
+                        do_jxb_id=do_jxb_id,
+                        kcmc=kcmc,
+                        kklxdm=kklxdm,
+                        xkkz_id=xkkz_id,
+                        cxbj=cxbj,
+                        xxkbj=xxkbj,
+                    ),
+                    retries=2,
+                    backoff_s=1.5,
+                )
+                ok = bool(res.get("ok"))
+                if not ok:
+                    enroll_failures += 1
+                logs.append(
+                    {
+                        "phase": "enroll",
+                        "kch_id": kch_id,
+                        "jxb_id": jxb_id,
+                        "name": e.get("jxbmc") or kcmc,
+                        "ok": ok,
+                        "msg": res.get("msg") or "",
+                    }
+                )
+                if idx < len(plan["to_enroll"]) - 1:
+                    time.sleep(delay_s)
+
+            # Verify final live selected list and sync portal UI
+            final_selected = []
+            try:
+                final_selected = self.bridge.fetch_selected_courses()
+            except Exception:
+                pass
+            self.bridge.reload_portal()
+
+            return {
+                "ok": (drop_failures == 0 and enroll_failures == 0),
+                "drop_total": len(plan["to_drop"]),
+                "drop_failures": drop_failures,
+                "enroll_total": len(plan["to_enroll"]),
+                "enroll_failures": enroll_failures,
+                "kept_total": len(plan["keep"]),
+                "logs": logs,
+                "final_selected": final_selected,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "logs": []}
+        finally:
+            self._busy_lock.release()
+
+    def _call_with_retry(self, fn: Any, retries: int = 2, backoff_s: float = 1.5) -> dict[str, Any]:
+        last: dict[str, Any] = {"ok": False, "msg": "未执行"}
+        for attempt in range(retries + 1):
+            try:
+                res = fn()
+                last = res if isinstance(res, dict) else {"ok": False, "msg": str(res)}
+                if last.get("ok") or not last.get("transient"):
+                    return last
+            except Exception as exc:
+                last = {"ok": False, "transient": True, "msg": str(exc)}
+            if attempt < retries:
+                time.sleep(backoff_s * (attempt + 1))
+        return last
+
+    # -------------------------
+    # Internal Enrichment
+    # -------------------------
+    def _enrich_courses(self, courses: list[CourseClass]) -> list[dict[str, Any]]:
+        slots_map = {c.jxb_id: parse_schedule(c.schedule_text) for c in courses}
+        enriched = []
+        for c in courses:
+            prob = compute_course_probability(c)
+            conflicts = []
+            for other in courses:
+                if other.jxb_id == c.jxb_id:
+                    continue
+                is_conf, reasons = classes_conflict(c, other, slots_map=slots_map)
+                if is_conf:
+                    conflicts.append(
+                        {
+                            "jxb_id": other.jxb_id,
+                            "kch_id": other.kch_id,
+                            "jxbmc": other.jxbmc,
+                            "reasons": reasons,
+                        }
+                    )
+            enriched.append(
+                {
+                    **c.to_dict(),
+                    "slots": [s.to_dict() for s in slots_map[c.jxb_id]],
+                    "probability": prob.to_dict(),
+                    "conflicts": conflicts,
+                }
+            )
+        return enriched

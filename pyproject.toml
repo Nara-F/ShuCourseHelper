@@ -1,0 +1,18 @@
+[project]
+name = "shucoursehelper"
+version = "0.1.0"
+description = "Lightweight pywebview desktop GUI helper for SHU undergraduate-graduate integrated course selection"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pywebview>=5.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,68 @@
+from shucoursehelper.models import CourseClass
+from shucoursehelper.schedule_parser import classes_conflict, parse_schedule, slots_conflict
+
+
+def test_parse_shu_multiline_schedule():
+    text = "星期一第5-6节{1-16周}\n星期三第5-6节{1-8周}"
+    slots = parse_schedule(text)
+    assert len(slots) == 2
+    assert slots[0].day == 1
+    assert (slots[0].start_period, slots[0].end_period) == (5, 6)
+    assert slots[0].weeks == tuple(range(1, 17))
+    assert slots[1].day == 3
+    assert slots[1].weeks == tuple(range(1, 9))
+
+
+def test_parse_odd_even_and_split_weeks():
+    odd = parse_schedule("星期二第3-4节{1-16周(单)}")
+    even = parse_schedule("星期二第3-4节{2-16周(双)}")
+    assert not slots_conflict(odd, even)
+
+    first_half = parse_schedule("星期五第1-2节{1-8周}")
+    second_half = parse_schedule("星期五第1-2节{9-16周}")
+    assert not slots_conflict(first_half, second_half)
+
+    overlapping = parse_schedule("星期五第2-3节{5-12周}")
+    assert slots_conflict(first_half, overlapping)
+    assert slots_conflict(second_half, overlapping)
+
+
+def test_same_course_code_counts_as_conflict():
+    c1 = CourseClass(
+        jxb_id="J1",
+        kch_id="GBK2000006",
+        kcmc="毛概",
+        jxbmc="毛概-0001",
+        schedule_text="星期一第1-2节{1-16周}",
+    )
+    c2 = CourseClass(
+        jxb_id="J2",
+        kch_id="GBK2000006",
+        kcmc="毛概",
+        jxbmc="毛概-0002",
+        schedule_text="星期四第9-11节{1-16周}",
+    )
+    is_conf, reasons = classes_conflict(c1, c2)
+    assert is_conf is True
+    assert reasons == ["same_course"]
+
+
+def test_both_same_course_and_time_overlap():
+    c1 = CourseClass(
+        jxb_id="J1",
+        kch_id="GBK2000006",
+        kcmc="毛概",
+        jxbmc="毛概-0001",
+        schedule_text="星期一第9-11节{1-16周}",
+    )
+    c2 = CourseClass(
+        jxb_id="J2",
+        kch_id="GBK2000006",
+        kcmc="毛概",
+        jxbmc="毛概-0002",
+        schedule_text="星期一第9-11节{1-16周}",
+    )
+    is_conf, reasons = classes_conflict(c1, c2)
+    assert is_conf is True
+    assert "same_course" in reasons
+    assert "time_overlap" in reasons

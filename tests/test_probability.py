@@ -1,0 +1,56 @@
+import pytest
+
+from shucoursehelper.models import Breakdown, CourseClass
+from shucoursehelper.probability import compute_course_probability
+
+
+def _make(cap: int, senior: int, preset: int, plan: int) -> CourseClass:
+    return CourseClass(
+        jxb_id="T1",
+        kch_id="K1",
+        kcmc="测试课",
+        jxbmc="测试课-0001",
+        capacity=cap,
+        breakdown=Breakdown(
+            preset_count=preset,
+            senior_count=senior,
+            plan_count=plan,
+            total_real=preset + senior + plan,
+        ),
+    )
+
+
+def test_exact_formula_normal_ratio():
+    # (100 - 10 - 30) / 80 = 60 / 80 = 0.75
+    res = compute_course_probability(_make(cap=100, senior=10, preset=30, plan=80))
+    assert res.has_breakdown is True
+    assert res.remaining_for_plan == 60
+    assert res.p == pytest.approx(0.75)
+    assert res.p_raw == pytest.approx(0.75)
+
+
+def test_formula_clamped_at_one():
+    # (135 - 6 - 20) / 22 = 109 / 22 > 1 => clamped to 1.0
+    res = compute_course_probability(_make(cap=135, senior=6, preset=20, plan=22))
+    assert res.p == pytest.approx(1.0)
+    assert res.p_raw == pytest.approx(109 / 22)
+
+
+def test_formula_zero_when_numerator_non_positive():
+    # Real screenshot case: capacity=90, senior=13, preset=78, plan=16 => (90-13-78)/16 = -1/16 => 0.0
+    res = compute_course_probability(_make(cap=90, senior=13, preset=78, plan=16))
+    assert res.remaining_for_plan == -1
+    assert res.p == 0.0
+
+
+def test_formula_zero_denominator_with_remaining():
+    res = compute_course_probability(_make(cap=90, senior=10, preset=20, plan=0))
+    assert res.remaining_for_plan == 60
+    assert res.p == 1.0
+
+
+def test_missing_breakdown():
+    c = CourseClass(jxb_id="T2", kch_id="K2", kcmc="无明细课", jxbmc="无明细课-01", capacity=80)
+    res = compute_course_probability(c)
+    assert res.has_breakdown is False
+    assert res.p is None

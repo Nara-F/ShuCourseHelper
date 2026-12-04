@@ -1,0 +1,123 @@
+from pathlib import Path
+
+from shucoursehelper.api import HelperAPI
+from shucoursehelper.models import Breakdown, CourseClass
+from shucoursehelper.storage import CourseStorage
+
+
+class _FakeBridge:
+    def __init__(self, selected):
+        self.selected = list(selected)
+        self.dropped = []
+        self.enrolled = []
+        self.drop_attempts = 0
+
+    def fetch_selected_courses(self):
+        return list(self.selected)
+
+    def resolve_fresh_do_jxb_id(self, kch_id, jxb_id):
+        return {"do_jxb_id": f"FRESH_{jxb_id}", "kklxdm": "01", "xkkz_id": "XKKZ1", "cxbj": "0", "xxkbj": "0"}
+
+    def drop_course(self, kch_id, do_jxb_id):
+        self.drop_attempts += 1
+        # Simulate transient busy error on first attempt to test high-availability retry
+        if self.drop_attempts == 1:
+            return {"ok": False, "transient": True, "code": "2", "msg": "服务器繁忙"}
+        self.dropped.append((kch_id, do_jxb_id))
+        self.selected = [s for s in self.selected if s["do_jxb_id"] != do_jxb_id]
+        return {"ok": True, "transient": False, "code": "1", "msg": "退课成功"}
+
+    def enroll_course(self, **kwargs):
+        self.enrolled.append(kwargs)
+        self.selected.append({"kch_id": kwargs["kch_id"], "jxb_id": kwargs["do_jxb_id"], "do_jxb_id": kwargs["do_jxb_id"]})
+        return {"ok": True, "transient": False, "flag": "1", "msg": "选课成功"}
+
+    def reload_portal(self):
+        pass
+
+
+def test_storage_and_round2_mode(tmp_path: Path):
+    storage = CourseStorage(tmp_path / "test.sqlite3")
+    api = HelperAPI(storage=storage)
+
+    res = api.load_demo_data()
+    assert res["ok"] is True
+    assert res["state"]["mode"] == "round1"
+    assert len(res["state"]["courses"]) == 6
+    assert len(res["state"]["arrangements"]) > 0
+
+    # Switch to Round 2: arrangements must be omitted while courses remain intact
+    r2 = api.set_mode("round2")
+    assert r2["mode"] == "round2"
+    assert r2["arrangements"] == []
+    assert len(r2["courses"]) == 6
+
+
+def test_one_click_apply_diff_and_retry(tmp_path: Path):
+    storage = CourseStorage(tmp_path / "apply.sqlite3")
+    c_keep = CourseClass(
+        jxb_id="J_KEEP",
+        kch_id="K_KEEP",
+        kcmc="已选保留课",
+        jxbmc="已选保留课-01",
+        schedule_text="星期四第1-2节{1-16周}",
+        desire="must",
+        source="live_search",
+        capacity=100,
+        breakdown=Breakdown(plan_count=50, total_real=50),
+    )
+    c_new_same_kch = CourseClass(
+        jxb_id="J_K1_NEW",
+        kch_id="K1",
+        kcmc="换班课",
+        jxbmc="换班课-02",
+        schedule_text="星期一第1-2节{1-16周}",
+        desire="must",
+        source="live_search",
+        capacity=100,
+        breakdown=Breakdown(plan_count=50, total_real=50),
+    )
+    c_new_time_conf = CourseClass(
+        jxb_id="J_K2",
+        kch_id="K2",
+        kcmc="新课",
+        jxbmc="新课-01",
+        schedule_text="星期二第3-4节{1-16周}",
+        desire="normal",
+        source="live_search",
+        capacity=100,
+        breakdown=Breakdown(plan_count=50, total_real=50),
+    )
+    for c in (c_keep, c_new_same_kch, c_new_time_conf):
+        storage.upsert_course(c)
+
+    live_selected = [
+        {"jxb_id": "J_KEEP", "do_jxb_id": "J_KEEP", "kch_id": "K_KEEP", "jxbmc": "已选保留课-01", "schedule_text": "星期四第1-2节{1-16周}", "is_preset": False},
+        {"jxb_id": "J_K1_OLD", "do_jxb_id": "J_K1_OLD", "kch_id": "K1", "jxbmc": "换班课-01", "schedule_text": "星期五第9-11节{1-16周}", "is_preset": True},
+        {"jxb_id": "J_CONFLICT", "do_jxb_id": "J_CONFLICT", "kch_id": "K_OTHER", "jxbmc": "冲突旧课-01", "schedule_text": "星期二第3-4节{1-16周}", "is_preset": False},
+    ]
+
+    api = HelperAPI(storage=storage)
+    fake = _FakeBridge(live_selected)
+    api.bridge = fake
+
+    target_ids = ["J_KEEP", "J_K1_NEW", "J_K2"]
+    preview = api.preview_apply_arrangement(target_ids)
+    assert preview["ok"] is True
+    plan = preview["plan"]
+    assert len(plan["keep"]) == 1
+    assert {d["jxb_id"] for d in plan["to_drop"]} == {"J_K1_OLD", "J_CONFLICT"}
+    assert plan["has_preset_drop"] is True
+    assert [e["jxb_id"] for e in plan["to_enroll"]] == ["J_K1_NEW", "J_K2"]
+
+    exec_res = api.execute_apply_arrangement(target_ids, delay_ms=600)
+    assert exec_res["ok"] is True
+    assert exec_res["kept_total"] == 1
+    assert exec_res["drop_total"] == 2
+    assert exec_res["drop_failures"] == 0
+    assert exec_res["enroll_total"] == 2
+    assert exec_res["enroll_failures"] == 0
+    # Verify retry worked on first transient drop failure
+    assert fake.drop_attempts == 3
+    # Verify fresh do_jxb_id was resolved before enrolling
+    assert fake.enrolled[0]["do_jxb_id"] == "FRESH_J_K1_NEW"

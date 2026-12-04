@@ -1,3 +1,6 @@
+import pytest
+
+from shucoursehelper import recommender
 from shucoursehelper.models import Breakdown, CourseClass, DesireLevel
 from shucoursehelper.recommender import generate_arrangements
 
@@ -73,3 +76,24 @@ def test_maximality_guaranteed():
         ids = {it.course.jxb_id for it in arr.items}
         assert "C3" in ids
         assert len(ids) == 2
+
+
+def test_native_search_preserves_ranking_and_node_budget_across_mask_words(monkeypatch):
+    native = pytest.importorskip("shucoursehelper._recommender_native")
+    courses = [_cls(f"J{i}", f"K{i}", "") for i in range(70)]
+    courses[0].schedule_text = courses[64].schedule_text = "星期一第1-2节{1-16周}"
+    courses[1].kch_id = courses[65].kch_id
+    courses[2].schedule_text = courses[66].schedule_text = "星期二第1-2节{1-16周}"
+    courses[2].manual_preset = True
+    courses[66].breakdown = None
+    courses[68].desire = "must"
+
+    for budget in (0, 70, 120, 120_000):
+        monkeypatch.setattr(recommender, "_native_search", None)
+        python_results = generate_arrangements(courses, max_search_nodes=budget)
+        monkeypatch.setattr(recommender, "_native_search", native.search)
+        native_results = generate_arrangements(courses, max_search_nodes=budget)
+        assert native_results == python_results
+
+    assert len(native_results) == 8
+    assert native_results[0].total_count == 67

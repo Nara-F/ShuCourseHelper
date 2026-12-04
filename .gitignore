@@ -8,5 +8,6 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+shucoursehelper/_recommender_native*.so
 data/
 .DS_Store

@@ -1,6 +1,10 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "shucoursehelper"
-version = "0.1.0"
+version = "1.0.1"
 description = "Lightweight pywebview desktop GUI helper for SHU undergraduate-graduate integrated course selection"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,6 +16,12 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+
+[tool.setuptools]
+packages = ["shucoursehelper"]
+
+[tool.setuptools.package-data]
+shucoursehelper = ["web/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

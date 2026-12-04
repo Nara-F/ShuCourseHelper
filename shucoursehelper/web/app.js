@@ -12,6 +12,7 @@
     liveCandidates: [],
     scanCandidates: [],
     detailJxbId: null,
+    detailTrigger: null,
     applyPreview: null,
     applying: false,
   };
@@ -58,9 +59,9 @@
     return 'mini-p-low';
   }
 
-  function pText(prob) {
+  function pText(prob, manualPreset = false) {
     if (!prob || prob.p === null || prob.p === undefined) return '待采集';
-    return `${prob.p_percent.toFixed(0)}%`;
+    return `${manualPreset ? '预制 ' : ''}${prob.p_percent.toFixed(0)}%`;
   }
 
   // -------------------------
@@ -305,7 +306,7 @@
           .join(' ');
 
         const badges = [];
-        badges.push(`<span class="mini-pill ${pBadgeClass(prob?.p)}" title="选上概率">${pText(prob)}</span>`);
+        badges.push(`<span class="mini-pill ${pBadgeClass(prob?.p)}" title="选上概率">${pText(prob, c.manual_preset)}</span>`);
         if (ev.hasRealTimeConflict) {
           badges.push(`<span class="mini-pill mini-conflict" title="时间重叠">${packed ? '叠' : '重叠'}</span>`);
         } else if (ev.hasSplitWeekShare) {
@@ -322,7 +323,7 @@
           <button type="button" class="${cls}"
                data-jxb="${esc(c.jxb_id)}"
                style="--start:${ev.start - 1};--span:${periodSpan};inset-inline-start:calc(${leftPct}% + 2px);inline-size:calc(${widthPct}% - 4px);"
-               aria-label="${esc(c.jxbmc)}，${esc(c.teacher || '未知教师')}，${esc(ev.slot.raw)}，${esc(desireLabel(c.desire))}${ev.hasRealTimeConflict ? '，时间重叠' : ''}${ev.hasSplitWeekShare ? '，有错周课程' : ''}${isSameKch ? '，同课号候选' : ''}，选上概率${pText(prob)}"
+               aria-label="${esc(c.jxbmc)}，${esc(c.teacher || '未知教师')}，${esc(ev.slot.raw)}，${esc(desireLabel(c.desire))}${ev.hasRealTimeConflict ? '，时间重叠' : ''}${ev.hasSplitWeekShare ? '，有错周课程' : ''}${isSameKch ? '，同课号候选' : ''}${c.manual_preset ? '，已标记为预制' : ''}，选上概率${pText(prob)}"
                title="${esc(c.jxbmc)} | ${esc(c.teacher)} | ${esc(ev.slot.raw)}">
             <span class="tt-card-title">${c.desire === 'must' ? '★ ' : ''}${esc(c.kcmc || c.jxbmc)}${esc(suffix)}</span>
             <span class="tt-card-meta">${esc(c.teacher || '未知教师')} · ${esc(ev.slot.week_label || '')}</span>
@@ -375,7 +376,7 @@
                 <span class="desire-pill ${esc(c.desire)}">${esc(desireLabel(c.desire))}</span>
                 <span class="arr-course-name" title="${esc(c.jxbmc)} (${esc(c.teacher)})">${esc(c.jxbmc)}</span>
                 <span class="muted">${esc(c.teacher)}</span>
-                <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>
+                <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr, c.manual_preset)}</span>
               </div>
             `;
           })
@@ -450,7 +451,7 @@
                 <div class="pool-title">${esc(c.jxbmc)}</div>
                 <div class="muted">${esc(c.kch_id)} · ${c.credits} 学分 · ${esc(c.teacher)} ${esc(c.teacher_title)} · ${esc(c.campus)}</div>
               </div>
-              <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>
+              <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr, c.manual_preset)}</span>
             </div>
             <div class="pool-meta">
               <div>${esc((c.schedule_text || '未解析时间').replace(/\n/g, ' / '))}</div>
@@ -512,6 +513,7 @@
             <div class="pool-meta">
               <div>${esc((c.schedule_text || '').replace(/\n/g, ' / '))}</div>
               <div>人数：${cur} / ${c.capacity} ${c.breakdown ? '（实时统计）' : '（列表参考）'}</div>
+              ${c.manual_preset ? `<div><span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability, true)}</span></div>` : ''}
             </div>
           </div>
         `;
@@ -522,12 +524,22 @@
   // -------------------------
   // Course Detail Modal
   // -------------------------
-  function openCourseDetail(jxbId) {
+  function renderDetailProbability(c) {
+    const pr = c.probability;
+    const badge = document.getElementById('detail-probability');
+    badge.className = `mini-pill ${pBadgeClass(pr?.p)}`;
+    badge.textContent = pText(pr, c.manual_preset);
+    document.getElementById('detail-formula').textContent = pr?.formula_text || '';
+    document.getElementById('detail-probability-note').textContent = pr?.note || '';
+  }
+
+  function openCourseDetail(trigger) {
+    const jxbId = trigger.dataset.jxb;
     const c = appState.courses.find((x) => x.jxb_id === jxbId);
     if (!c) return;
     appState.detailJxbId = jxbId;
+    appState.detailTrigger = trigger;
 
-    const pr = c.probability;
     const bd = c.breakdown;
     document.getElementById('detail-title').textContent = `${c.jxbmc} (${c.kch_id})`;
 
@@ -573,10 +585,13 @@
       <div class="breakdown-box">
         <div style="display:flex;justify-content:space-between;align-items:center">
           <b>实时人数明细与选上概率</b>
-          <span class="mini-pill ${pBadgeClass(pr?.p)}" style="font-size:12px;padding:2px 8px">${pText(pr)}</span>
+          <span id="detail-probability" class="mini-pill" style="font-size:12px;padding:2px 8px"></span>
         </div>
-        <div class="muted" style="margin-top:4px;font-family:monospace">${esc(pr?.formula_text || '')}</div>
-        ${pr?.note ? `<div class="muted" style="margin-top:2px">${esc(pr.note)}</div>` : ''}
+        <label class="checkbox-inline detail-preset" for="detail-manual-preset">
+          <input id="detail-manual-preset" type="checkbox" ${c.manual_preset ? 'checked' : ''} /> 标记为预制（本地估算 100%）
+        </label>
+        <div id="detail-formula" class="muted" style="margin-top:4px;font-family:monospace"></div>
+        <div id="detail-probability-note" class="muted"></div>
         ${tiersHtml}
       </div>
 
@@ -585,6 +600,32 @@
         ${conflictHtml}
       </div>
     `;
+    renderDetailProbability(c);
+
+    const presetInput = document.getElementById('detail-manual-preset');
+    presetInput.addEventListener('click', (ev) => {
+      if (presetInput.getAttribute('aria-disabled') === 'true') ev.preventDefault();
+    });
+    presetInput.addEventListener('change', async () => {
+      const marked = presetInput.checked;
+      presetInput.setAttribute('aria-disabled', 'true');
+      try {
+        const res = await api().update_manual_preset(jxbId, marked);
+        if (!res.ok) throw new Error(res.error || '未能保存预制标记');
+        applyAppState(res.state);
+        const updated = appState.courses.find((x) => x.jxb_id === jxbId);
+        if (presetInput.isConnected && updated) {
+          presetInput.checked = Boolean(updated.manual_preset);
+          renderDetailProbability(updated);
+        }
+        toast(marked ? '已标记为预制，估算概率为 100%' : '已取消预制标记', 'ok');
+      } catch (err) {
+        presetInput.checked = !marked;
+        toast(`更新预制标记失败。${err.message}`, 'err');
+      } finally {
+        presetInput.removeAttribute('aria-disabled');
+      }
+    });
 
     document.getElementById('detail-desire-sel').addEventListener('change', async (ev) => {
       const sync = document.getElementById('detail-sync-kch').checked;
@@ -599,7 +640,20 @@
   // -------------------------
   // Import Modal Logic
   // -------------------------
-  function renderImportCandidates(containerId, list, checkPrefix) {
+  function importBreakdownMarkup(course) {
+    const bd = course.breakdown;
+    return bd
+      ? `实${bd.total_real}/${course.capacity}<br/><span class="muted">预${bd.preset_count} 培${bd.plan_count} 高${bd.senior_count} 其${bd.other_count}</span>`
+      : `参考 ${course.ref_enrolled}/${course.capacity}`;
+  }
+
+  function importProbabilityMarkup(course, saved) {
+    const preset = saved?.manual_preset;
+    const probability = preset ? saved.probability : course.probability;
+    return `<span class="mini-pill ${pBadgeClass(probability?.p)}">${pText(probability, preset)}</span>`;
+  }
+
+  function renderImportCandidates(containerId, list, checkPrefix, { preserveSelection = false, appendFrom = 0 } = {}) {
     const box = document.getElementById(containerId);
     if (!list.length) {
       box.innerHTML = `<div class="empty-state">暂无可导入的教学班数据。</div>`;
@@ -607,54 +661,65 @@
       return;
     }
 
-    const existingIds = new Set(appState.courses.map((c) => c.jxb_id));
-    box.innerHTML = `
-      <table class="imp-table">
-        <thead>
-          <tr>
-            <th scope="col">选择</th>
-            <th scope="col">教学班 / 课程号</th>
-            <th scope="col">教师</th>
-            <th scope="col">上课时间 / 校区</th>
-            <th scope="col">实时人数明细</th>
-            <th scope="col">选上概率</th>
-            <th scope="col">想要程度</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${list
-            .map((c, idx) => {
-              const pr = c.probability;
-              const bd = c.breakdown;
-              const already = existingIds.has(c.jxb_id);
-              const bdTxt = bd
-                ? `实${bd.total_real}/${c.capacity}<br/><span class="muted">预${bd.preset_count} 培${bd.plan_count} 高${bd.senior_count} 其${bd.other_count}</span>`
-                : `参考 ${c.ref_enrolled}/${c.capacity}`;
-              return `
-                <tr>
-                  <td><input type="checkbox" class="${checkPrefix}-chk" data-idx="${idx}" aria-label="选择 ${esc(c.jxbmc)}" /></td>
-                  <td>
-                    <div style="font-weight:700">${esc(c.jxbmc)} ${already ? '<span class="mini-pill mini-p-high">已在课表</span>' : ''}</div>
-                    <div class="muted">${esc(c.kch_id)} · ${c.credits} 学分</div>
-                  </td>
-                  <td>${esc(c.teacher)}<div class="muted">${esc(c.teacher_title)}</div></td>
-                  <td>${esc((c.schedule_text || '').replace(/\n/g, ' / '))}<div class="muted">${esc(c.campus)}</div></td>
-                  <td>${bdTxt}</td>
-                  <td><span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span></td>
-                  <td>
-                    <select class="select ${checkPrefix}-desire" data-idx="${idx}" aria-label="${esc(c.jxbmc)} 的想要程度">
-                      <option value="must">特别想要</option>
-                      <option value="normal" selected>一般</option>
-                      <option value="optional">可灵活丢弃</option>
-                    </select>
-                  </td>
-                </tr>
-              `;
-            })
-            .join('')}
-        </tbody>
-      </table>
-    `;
+    const existingCourses = new Map(appState.courses.map((c) => [c.jxb_id, c]));
+    const existingRows = appendFrom > 0 ? box.querySelector('tbody') : null;
+    if (!existingRows) appendFrom = 0;
+    const selections = new Map();
+    if (preserveSelection) {
+      box.querySelectorAll(`.${checkPrefix}-chk`).forEach((checkbox) => {
+        selections.set(Number(checkbox.dataset.idx), {
+          checked: checkbox.checked,
+          desire: checkbox.closest('tr').querySelector('select').value,
+        });
+      });
+    }
+    const rows = list.slice(appendFrom).map((c, index) => {
+      const idx = appendFrom + index;
+      const saved = existingCourses.get(c.jxb_id);
+      const selection = selections.get(idx);
+      const desire = selection?.desire || 'normal';
+      return `
+        <tr>
+          <td><input type="checkbox" class="${checkPrefix}-chk" data-idx="${idx}" aria-label="选择 ${esc(c.jxbmc)}" ${selection?.checked ? 'checked' : ''} /></td>
+          <td>
+            <div style="font-weight:700">${esc(c.jxbmc)} ${saved ? '<span class="mini-pill mini-p-high">已在课表</span>' : ''}</div>
+            <div class="muted">${esc(c.kch_id)} · ${c.credits} 学分</div>
+          </td>
+          <td>${esc(c.teacher)}<div class="muted">${esc(c.teacher_title)}</div></td>
+          <td>${esc((c.schedule_text || '').replace(/\n/g, ' / '))}<div class="muted">${esc(c.campus)}</div></td>
+          <td class="imp-breakdown">${importBreakdownMarkup(c)}</td>
+          <td class="imp-probability">${importProbabilityMarkup(c, saved)}</td>
+          <td>
+            <select class="select ${checkPrefix}-desire" data-idx="${idx}" aria-label="${esc(c.jxbmc)} 的想要程度">
+              <option value="must" ${desire === 'must' ? 'selected' : ''}>特别想要</option>
+              <option value="normal" ${desire === 'normal' ? 'selected' : ''}>一般</option>
+              <option value="optional" ${desire === 'optional' ? 'selected' : ''}>可灵活丢弃</option>
+            </select>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    if (existingRows) {
+      existingRows.insertAdjacentHTML('beforeend', rows);
+    } else {
+      box.innerHTML = `
+        <table class="imp-table">
+          <thead>
+            <tr>
+              <th scope="col">选择</th>
+              <th scope="col">教学班 / 课程号</th>
+              <th scope="col">教师</th>
+              <th scope="col">上课时间 / 校区</th>
+              <th scope="col">实时人数明细</th>
+              <th scope="col">选上概率</th>
+              <th scope="col">想要程度</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `;
+    }
     updateImportSelectedCount();
   }
 
@@ -678,6 +743,156 @@
     selectAll.checked = total > 0 && count === total;
     selectAll.indeterminate = count > 0 && count < total;
     document.getElementById('import-selected-count').textContent = `已勾选 ${count} 个教学班`;
+  }
+
+  function bindLiveSearch() {
+    const form = document.getElementById('live-search-form');
+    const dayInput = document.getElementById('imp-search-day');
+    const startInput = document.getElementById('imp-search-start');
+    const endInput = document.getElementById('imp-search-end');
+    const countInput = document.getElementById('imp-search-count');
+    const detailsInput = document.getElementById('imp-fetch-bd');
+    const delayInput = document.getElementById('imp-delay');
+    const searchButton = document.getElementById('btn-do-live-search');
+    const continueButton = document.getElementById('btn-continue-live-search');
+    const results = document.getElementById('imp-live-results');
+    const status = document.getElementById('imp-search-status');
+    const detailsStatus = document.getElementById('imp-search-details-status');
+    let lastQuery = null;
+    let nextOffset = null;
+    let breakdownQueue = Promise.resolve();
+
+    DAYS.forEach((label, index) => dayInput.add(new Option(label, String(index + 1))));
+    for (let period = 1; period <= 13; period++) {
+      startInput.add(new Option(`第 ${period} 节`, String(period)));
+      endInput.add(new Option(`第 ${period} 节`, String(period)));
+      countInput.add(new Option(`${period} 节`, String(period)));
+    }
+
+    function clearRangeError() {
+      endInput.setCustomValidity('');
+      endInput.removeAttribute('aria-invalid');
+    }
+    startInput.addEventListener('input', clearRangeError);
+    endInput.addEventListener('input', clearRangeError);
+    detailsInput.addEventListener('change', () => { delayInput.disabled = !detailsInput.checked; });
+
+    function queueBreakdowns(query, candidates, startIndex) {
+      if (!query.fetchDetails || !candidates.length) return;
+      query.pendingDetails++;
+      detailsStatus.textContent = '正在后台查询人数明细，可以先勾选课程。';
+
+      breakdownQueue = breakdownQueue.then(async () => {
+        try {
+          if (lastQuery !== query) return;
+          const res = await api().fetch_live_search_breakdowns(candidates, query.delayMs);
+          if (lastQuery !== query) return;
+          if (!res.ok) throw new Error(res.warning || res.error || '人数明细查询失败。');
+
+          const detailsById = new Map((res.candidates || []).map((c) => [c.jxb_id, c]));
+          const savedById = new Map(appState.courses.map((c) => [c.jxb_id, c]));
+          const rows = results.querySelector('tbody')?.rows;
+          candidates.forEach((candidate, offset) => {
+            const index = startIndex + offset;
+            const enriched = detailsById.get(candidate.jxb_id);
+            if (!enriched?.breakdown || appState.liveCandidates[index]?.jxb_id !== candidate.jxb_id) return;
+            appState.liveCandidates[index] = enriched;
+            const row = rows?.[index];
+            if (!row) return;
+            row.querySelector('.imp-breakdown').innerHTML = importBreakdownMarkup(enriched);
+            row.querySelector('.imp-probability').innerHTML = importProbabilityMarkup(enriched, savedById.get(enriched.jxb_id));
+          });
+          if (res.partial) query.detailWarning = res.warning || '部分人数明细查询失败。';
+        } catch (err) {
+          query.detailWarning = err.message;
+        } finally {
+          query.pendingDetails--;
+          if (lastQuery === query && query.pendingDetails === 0) {
+            detailsStatus.textContent = query.detailWarning
+              ? `${query.detailWarning} 可在导入后点击「刷新明细」重试。`
+              : '已更新人数明细。';
+          }
+        }
+      });
+    }
+
+    async function runSearch(query, offset = 1) {
+      const append = offset > 1;
+      const continuingWithFocus = append && document.activeElement === continueButton;
+
+      searchButton.disabled = true;
+      continueButton.disabled = true;
+      status.textContent = append ? '正在继续查询教务课程…' : '正在查询教务课程…';
+      try {
+        const res = await api().search_live_courses(query.keyword, false, query.delayMs, query.filter, offset);
+        if (!res.ok) throw new Error(res.error || '教务搜索未返回结果');
+
+        const previous = append ? appState.liveCandidates : [];
+        const seen = new Set(previous.map((c) => c.jxb_id));
+        const added = [];
+        for (const candidate of res.candidates || []) {
+          if (seen.has(candidate.jxb_id)) continue;
+          seen.add(candidate.jxb_id);
+          added.push(candidate);
+        }
+        if (!append) {
+          lastQuery = query;
+          detailsStatus.textContent = '';
+        }
+        appState.liveCandidates = [...previous, ...added];
+        nextOffset = res.has_more && Number.isInteger(res.next_offset) && res.next_offset > offset ? res.next_offset : null;
+        const count = appState.liveCandidates.length;
+        status.textContent = append
+          ? `本批新增 ${added.length} 个教学班，累计 ${count} 个。`
+          : `找到 ${count} 个教学班。`;
+        if (res.partial) status.textContent += ` ${res.warning || '部分课程查询失败，可重新搜索。'}`;
+        if (nextOffset !== null) status.textContent += ' 还有课程可继续搜索。';
+        if (!append || added.length) {
+          renderImportCandidates('imp-live-results', appState.liveCandidates, 'live', { appendFrom: previous.length });
+        }
+        queueBreakdowns(query, added, previous.length);
+      } catch (err) {
+        const retained = appState.liveCandidates.length ? ' 已保留当前结果。' : '';
+        status.textContent = `查询失败。${err.message}${retained}`;
+      } finally {
+        searchButton.disabled = false;
+        continueButton.disabled = false;
+        continueButton.classList.toggle('hidden', nextOffset === null);
+        if (continuingWithFocus && [document.body, continueButton].includes(document.activeElement)) {
+          (nextOffset === null ? status : continueButton).focus();
+        }
+      }
+    }
+
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (searchButton.disabled) return;
+      const data = new FormData(form);
+      const keyword = data.get('keyword').trim();
+      const day = Number(data.get('day')) || null;
+      const start_period = Number(data.get('start_period')) || null;
+      const end_period = Number(data.get('end_period')) || null;
+      const period_count = Number(data.get('period_count')) || null;
+      const filter = day || start_period || end_period || period_count ? { day, start_period, end_period, period_count } : null;
+      if (start_period !== null && end_period !== null && start_period > end_period) {
+        endInput.setCustomValidity('结束节次应等于或晚于起始节次。');
+        endInput.setAttribute('aria-invalid', 'true');
+        endInput.reportValidity();
+        return;
+      }
+      runSearch({
+        keyword,
+        fetchDetails: data.has('fetch_breakdowns'),
+        delayMs: Number(data.get('delay_ms')) || 350,
+        filter,
+        pendingDetails: 0,
+        detailWarning: '',
+      });
+    });
+
+    continueButton.addEventListener('click', () => {
+      if (lastQuery && nextOffset !== null && !searchButton.disabled) runSearch(lastQuery, nextOffset);
+    });
   }
 
   // -------------------------
@@ -742,7 +957,7 @@
                 `<div class="diff-item enroll">
                   <span class="desire-pill ${esc(e.desire)}">${esc(desireLabel(e.desire))}</span>
                   <b>${esc(e.jxbmc)}</b> (${esc(e.kch_id)}) · ${esc(e.teacher)}
-                  <span class="mini-pill ${pBadgeClass(e.probability?.p)}">${pText(e.probability)}</span>
+                  <span class="mini-pill ${pBadgeClass(e.probability?.p)}">${pText(e.probability, e.manual_preset)}</span>
                 </div>`
             )
             .join('')
@@ -919,6 +1134,8 @@
 
     ['btn-open-import', 'btn-empty-import'].forEach((id) => {
       document.getElementById(id).addEventListener('click', () => {
+        if (appState.liveCandidates.length) renderImportCandidates('imp-live-results', appState.liveCandidates, 'live', { preserveSelection: true });
+        if (appState.scanCandidates.length) renderImportCandidates('imp-scan-results', appState.scanCandidates, 'scan', { preserveSelection: true });
         openModal('modal-import');
         updateImportSelectedCount();
       });
@@ -949,7 +1166,7 @@
     // Timetable card click -> detail modal
     document.getElementById('timetable-grid').addEventListener('click', (e) => {
       const card = e.target.closest('.tt-card');
-      if (card) openCourseDetail(card.dataset.jxb);
+      if (card) openCourseDetail(card);
     });
 
     // Arrangement actions
@@ -984,7 +1201,7 @@
     document.getElementById('pool-list').addEventListener('click', async (e) => {
       const dBtn = e.target.closest('.btn-pool-detail');
       if (dBtn) {
-        openCourseDetail(dBtn.dataset.jxb);
+        openCourseDetail(dBtn);
         return;
       }
       const delBtn = e.target.closest('.btn-pool-del');
@@ -993,6 +1210,18 @@
         applyAppState(res.state);
         toast('已从课表移除', 'ok');
       }
+    });
+
+    const detailDialog = document.getElementById('modal-detail');
+    detailDialog.addEventListener('close', () => {
+      const trigger = appState.detailTrigger;
+      if (!trigger || detailDialog.open) return;
+      appState.detailTrigger = null;
+      const focused = document.activeElement;
+      if (trigger.isConnected || (focused !== document.body && !detailDialog.contains(focused))) return;
+      const selector = trigger.matches('.tt-card') ? '.tt-card' : '.btn-pool-detail';
+      const replacement = [...document.querySelectorAll(selector)].find((button) => button.dataset.jxb === trigger.dataset.jxb);
+      replacement?.focus();
     });
 
     // Detail modal delete
@@ -1012,31 +1241,7 @@
       });
     });
 
-    // Live Search
-    document.getElementById('btn-do-live-search').addEventListener('click', async () => {
-      const kw = (document.getElementById('imp-search-kw').value || '').trim();
-      const fetchBd = document.getElementById('imp-fetch-bd').checked;
-      const delayMs = parseInt(document.getElementById('imp-delay').value || '350', 10);
-      const statusEl = document.getElementById('imp-search-status');
-      const btn = document.getElementById('btn-do-live-search');
-      btn.disabled = true;
-      statusEl.textContent = '正在向教务系统查询课程并爬取实时明细...';
-      try {
-        const res = await api().search_live_courses(kw, fetchBd, delayMs);
-        if (!res.ok) {
-          statusEl.textContent = '查询失败：' + res.error;
-          toast(res.error, 'err');
-          return;
-        }
-        appState.liveCandidates = res.candidates || [];
-        statusEl.textContent = `找到 ${appState.liveCandidates.length} 个教学班（勾选后点右下角导入）。`;
-        renderImportCandidates('imp-live-results', appState.liveCandidates, 'live');
-      } catch (err) {
-        statusEl.textContent = `查询失败。${err.message}`;
-      } finally {
-        btn.disabled = false;
-      }
-    });
+    bindLiveSearch();
 
     // Page Scan
     document.getElementById('btn-do-page-scan').addEventListener('click', async () => {
@@ -1168,9 +1373,12 @@
         },
         source: 'manual',
       };
+      const presetInput = document.getElementById('man-manual-preset');
+      if (presetInput.checked) item.manual_preset = true;
 
       const res = await api().import_courses([item]);
       applyAppState(res.state);
+      presetInput.checked = false;
       closeModal('modal-import');
       toast(`已导入 ${item.jxbmc}`, 'ok');
     });

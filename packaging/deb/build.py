@@ -16,9 +16,10 @@ PACKAGE = "shucoursehelper"
 def main() -> None:
     metadata = tomllib.loads((PROJECT / "pyproject.toml").read_text(encoding="utf-8"))
     version = f"{metadata['project']['version']}-1"
+    architecture = subprocess.check_output(["dpkg", "--print-architecture"], text=True).strip()
     dist = PROJECT / "dist"
     dist.mkdir(exist_ok=True)
-    artifact = dist / f"{PACKAGE}_{version}_all.deb"
+    artifact = dist / f"{PACKAGE}_{version}_{architecture}.deb"
 
     with TemporaryDirectory(prefix=".deb-", dir=dist) as workdir:
         work = Path(workdir)
@@ -28,9 +29,19 @@ def main() -> None:
         shutil.copytree(
             PROJECT / PACKAGE,
             app_dir / PACKAGE,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.so", "*.cpp"),
         )
         shutil.copyfile(PROJECT / "run.py", app_dir / "run.py")
+        subprocess.run(
+            [
+                sys.executable, "setup.py", "build_ext",
+                "--build-lib", str(app_dir), "--build-temp", str(work / "native"),
+            ],
+            cwd=PROJECT,
+            check=True,
+        )
+        if not (app_dir / PACKAGE / "_recommender_native.abi3.so").is_file():
+            raise RuntimeError("C++ 扩展构建失败，请安装 C++17 编译器和 Python 开发头文件")
 
         subprocess.run(
             [
@@ -73,11 +84,11 @@ def main() -> None:
             f"Version: {version}\n"
             "Section: education\n"
             "Priority: optional\n"
-            "Architecture: all\n"
+            f"Architecture: {architecture}\n"
             "Maintainer: ShuCourseHelper <packaging@shucoursehelper.invalid>\n"
             f"Installed-Size: {(installed_bytes + 1023) // 1024}\n"
             "Depends: python3 (>= 3.10), python3-gi, python3-typing-extensions, "
-            "gir1.2-gtk-3.0, gir1.2-webkit2-4.1 (>= 2.40), ca-certificates\n"
+            "gir1.2-gtk-3.0, gir1.2-webkit2-4.1 (>= 2.40), ca-certificates, libstdc++6\n"
             "Recommends: fonts-noto-cjk\n"
             "Description: Shanghai University course planning assistant\n"
             " Preview weekly schedules and course conflicts, with an embedded portal\n"

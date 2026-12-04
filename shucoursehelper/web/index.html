@@ -160,17 +160,56 @@
     <div class="modal-body">
       <!-- Subtab 1: Live Search -->
       <div id="mtab-live-search" class="mtab-pane active" role="tabpanel" aria-labelledby="mtab-trigger-live-search">
-        <div class="form-row">
-          <input id="imp-search-kw" class="input flex-1" type="search" placeholder="课程号、课程名或教师姓名" aria-label="教务课程搜索" autofocus />
-          <label class="checkbox-inline">
-            <input id="imp-fetch-bd" type="checkbox" checked /> 同步爬取人数明细
-          </label>
-          <label class="inline-field">
-            间隔（毫秒）
-            <input id="imp-delay" class="input input-sm" type="number" value="350" min="200" max="3000" step="50" />
-          </label>
-          <button id="btn-do-live-search" class="btn btn-primary">搜索课程</button>
-        </div>
+        <search>
+          <form id="live-search-form">
+            <div class="form-row live-search-fields">
+              <div class="search-field search-keyword">
+                <label for="imp-search-kw">课程号、课程名或教师姓名</label>
+                <input id="imp-search-kw" name="keyword" class="input" type="search" enterkeyhint="search" autofocus />
+              </div>
+              <fieldset class="search-time-filter">
+                <legend>上课时间</legend>
+                <div class="form-row">
+                  <div class="search-field">
+                    <label for="imp-search-day">星期</label>
+                    <select id="imp-search-day" name="day" class="select">
+                      <option value="">不限</option>
+                    </select>
+                  </div>
+                  <div class="search-field">
+                    <label for="imp-search-start">起始节次</label>
+                    <select id="imp-search-start" name="start_period" class="select" aria-describedby="imp-search-time-hint">
+                      <option value="">不限</option>
+                    </select>
+                  </div>
+                  <div class="search-field">
+                    <label for="imp-search-end">结束节次</label>
+                    <select id="imp-search-end" name="end_period" class="select" aria-describedby="imp-search-time-hint">
+                      <option value="">不限</option>
+                    </select>
+                  </div>
+                  <div class="search-field">
+                    <label for="imp-search-count">连续节数</label>
+                    <select id="imp-search-count" name="period_count" class="select" aria-describedby="imp-search-time-hint">
+                      <option value="">不限</option>
+                    </select>
+                  </div>
+                </div>
+              </fieldset>
+            </div>
+            <p id="imp-search-time-hint" class="muted search-time-hint">可只按时间搜索。节次范围匹配有重叠的时段，连续节数按单次上课长度匹配。</p>
+            <div class="form-row">
+              <label class="checkbox-inline" for="imp-fetch-bd">
+                <input id="imp-fetch-bd" name="fetch_breakdowns" type="checkbox" /> 查询实时人数明细
+              </label>
+              <label class="inline-field" for="imp-delay">
+                明细请求间隔（毫秒）
+                <input id="imp-delay" name="delay_ms" class="input input-sm" type="number" value="350" min="200" max="3000" step="50" disabled />
+              </label>
+              <button id="btn-do-live-search" type="submit" class="btn btn-primary">搜索课程</button>
+            </div>
+          </form>
+        </search>
         <div class="import-toolbar">
           <label class="checkbox-inline"><input id="imp-check-all" type="checkbox" /> 全选</label>
           <label class="inline-field">
@@ -181,8 +220,10 @@
               <option value="optional">可灵活丢弃</option>
             </select>
           </label>
-          <span id="imp-search-status" class="muted" role="status">请先进入教务页，登录后打开「本研一体化选课」。</span>
+          <span id="imp-search-status" class="muted" role="status" tabindex="-1">请先进入教务页，登录后打开「本研一体化选课」。</span>
+          <button id="btn-continue-live-search" type="button" class="btn btn-xs btn-secondary hidden">继续本次搜索</button>
         </div>
+        <p id="imp-search-details-status" class="muted" role="status"></p>
         <div id="imp-live-results" class="import-results"></div>
       </div>
 
@@ -232,6 +273,9 @@
               <option value="normal" selected>一般（默认）</option>
               <option value="optional">可灵活丢弃</option>
             </select>
+          </label>
+          <label class="checkbox-inline manual-preset span-2" for="man-manual-preset">
+            <input id="man-manual-preset" type="checkbox" /> 标记为预制（本地估算 100%）
           </label>
         </div>
         <div class="form-row manual-actions">

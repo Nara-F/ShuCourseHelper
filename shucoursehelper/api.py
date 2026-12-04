@@ -219,6 +219,7 @@ class HelperAPI:
         self.portal = portal
         self.bridge = ShuPortalBridge(portal) if portal is not None else None
         self._busy_lock = threading.Lock()
+        self._live_breakdown_lock = threading.Lock()
         self._apply_preview: tuple[str, dict[str, list[tuple[str, str, bool]]]] | None = None
 
     def attach_portal(self, portal: Any) -> None:
@@ -304,70 +305,153 @@ class HelperAPI:
         keyword: str,
         fetch_breakdowns: bool = True,
         delay_ms: int = 350,
+        schedule_filter: dict[str, int | None] | None = None,
+        search_offset: int = 1,
     ) -> dict[str, Any]:
         if not self.bridge:
             return {"ok": False, "error": "教务页尚未就绪"}
         try:
-            res = self.bridge.search_courses(keyword, max_courses=8)
-            raw_classes = res.get("classes") or []
-            delay_s = max(0.2, min(3.0, (delay_ms or 350) / 1000.0))
-
-            enriched_candidates = []
-            for idx, item in enumerate(raw_classes):
-                course = CourseClass.from_dict(item)
-                if fetch_breakdowns and course.kch_id and course.jxb_id:
-                    try:
-                        bd_dict = self.bridge.fetch_breakdown(course.kch_id, course.jxb_id)
-                        course.breakdown = Breakdown.from_dict(bd_dict)
-                    except Exception:
-                        course.breakdown = None
-                    if idx < len(raw_classes) - 1:
-                        time.sleep(delay_s)
-
-                prob = compute_course_probability(course)
-                slots = [s.to_dict() for s in parse_schedule(course.schedule_text)]
-                enriched_candidates.append(
-                    {
-                        **course.to_dict(),
-                        "slots": slots,
-                        "probability": prob.to_dict(),
-                    }
-                )
-
+            filters = self._normalize_schedule_filter(schedule_filter)
+            if type(search_offset) is not int or not 1 <= search_offset <= 2**31 - 40:
+                raise ValueError("搜索位置无效，请重新搜索")
+            res = self.bridge.search_courses(
+                keyword, max_courses=8, schedule_filter=filters, search_offset=search_offset
+            )
+            next_offset = res.get("next_offset")
+            warning = res.get("warning", "")
             return {
                 "ok": True,
                 "courses": res.get("courses") or [],
-                "candidates": enriched_candidates,
+                "candidates": self._live_candidates(res.get("classes") or [], fetch_breakdowns, delay_ms),
+                "has_more": next_offset is not None,
+                "next_offset": next_offset,
+                "partial": bool(warning),
+                "warning": warning,
             }
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    @staticmethod
+    def _normalize_schedule_filter(schedule_filter: dict[str, int | None] | None) -> dict[str, int]:
+        if schedule_filter is None:
+            return {}
+        if not isinstance(schedule_filter, dict):
+            raise ValueError("上课时间筛选无效")
+        result = {}
+        for key, limit in (("day", 7), ("start_period", 13), ("end_period", 13), ("period_count", 13)):
+            value = schedule_filter.get(key)
+            if value is not None:
+                if type(value) is not int or not 1 <= value <= limit:
+                    raise ValueError("星期或节次超出有效范围")
+                result[key] = value
+        start = result.get("start_period", result.get("end_period"))
+        if start is not None:
+            end = result.get("end_period", start)
+            if start > end:
+                raise ValueError("开始节次不能晚于结束节次")
+            result.update(start_period=start, end_period=end)
+        return result
+
+    def _live_candidates(
+        self, raw_classes: list[dict[str, Any]], fetch_breakdowns: bool, delay_ms: int
+    ) -> list[dict[str, Any]]:
+        candidates = []
+        seen_ids = set()
+        for item in raw_classes:
+            course = CourseClass.from_dict(item)
+            if course.jxb_id and course.jxb_id in seen_ids:
+                continue
+            seen_ids.add(course.jxb_id)
+            candidates.append({
+                **course.to_dict(),
+                "slots": [slot.to_dict() for slot in parse_schedule(course.schedule_text)],
+                "probability": compute_course_probability(course).to_dict(),
+            })
+        if fetch_breakdowns and candidates:
+            return self.fetch_live_search_breakdowns(candidates, delay_ms)["candidates"]
+        return candidates
+
+    def fetch_live_search_breakdowns(
+        self, candidates: list[dict[str, Any]], delay_ms: int = 350
+    ) -> dict[str, Any]:
+        """Enrich an already displayed batch without losing its usable data on failure."""
+        if not isinstance(candidates, list) or any(not isinstance(item, dict) for item in candidates):
+            return {"ok": False, "candidates": [], "partial": False, "warning": "教学班列表无效"}
+
+        targets: dict[tuple[str, str], list[tuple[int, CourseClass]]] = {}
+        try:
+            delay_s = max(0.2, min(3.0, (delay_ms or 350) / 1000.0))
+            for index, item in enumerate(candidates):
+                course = CourseClass.from_dict(item)
+                if course.kch_id and course.jxb_id and not course.jxb_id.startswith(("MANUAL_", "DEMO_")):
+                    targets.setdefault((course.kch_id, course.jxb_id), []).append((index, course))
+        except (AttributeError, TypeError, ValueError):
+            return {"ok": False, "candidates": candidates, "partial": True, "warning": "教学班数据或查询间隔无效"}
+
+        if not targets:
+            return {"ok": True, "candidates": candidates, "partial": False, "warning": ""}
+        bridge = self.bridge
+        if not bridge:
+            return {"ok": False, "candidates": candidates, "partial": True, "warning": "教务页尚未就绪"}
+        if not self._live_breakdown_lock.acquire(blocking=False):
+            return {"ok": True, "candidates": candidates, "partial": True, "warning": "另一批人数明细正在查询"}
+
+        enriched = candidates.copy()
+        completed = 0
+        stopped = ""
+        next_start = time.monotonic()
+        deadline = next_start + 12.0
+        try:
+            for (kch_id, jxb_id), entries in targets.items():
+                now = time.monotonic()
+                if max(now, next_start) >= deadline:
+                    stopped = "查询达到本批时间上限"
+                    break
+                if now < next_start:
+                    time.sleep(next_start - now)
+                    now = time.monotonic()
+                    if now >= deadline:
+                        stopped = "查询达到本批时间上限"
+                        break
+                next_start = now + delay_s
+                try:
+                    breakdown = Breakdown.from_dict(bridge.fetch_breakdown(kch_id, jxb_id))
+                except Exception as exc:
+                    message = str(exc)
+                    if isinstance(exc, TimeoutError) or "超时" in message:
+                        stopped = "教务人数明细响应超时"
+                        break
+                    if "HTTP 429" in message or "过于频繁" in message:
+                        stopped = "教务请求过于频繁"
+                        break
+                    if any(reason in message for reason in ("HTTP 401", "HTTP 403", "重新登录", "请先在教务页")):
+                        stopped = "请确认教务登录状态"
+                        break
+                    continue
+                if breakdown is None:
+                    continue
+                for index, course in entries:
+                    course.breakdown = breakdown
+                    enriched[index] = {
+                        **enriched[index],
+                        "breakdown": breakdown.to_dict(),
+                        "probability": compute_course_probability(course).to_dict(),
+                    }
+                completed += 1
+        finally:
+            self._live_breakdown_lock.release()
+
+        partial = completed < len(targets)
+        warning = f"已获取 {completed} / {len(targets)} 个教学班的人数明细。" if partial else ""
+        if stopped:
+            warning += f"{stopped}。"
+        return {"ok": True, "candidates": enriched, "partial": partial, "warning": warning}
 
     def scan_portal_page(self, fetch_breakdowns: bool = True, delay_ms: int = 350) -> dict[str, Any]:
         if not self.bridge:
             return {"ok": False, "error": "教务页未就绪"}
         try:
-            raw_classes = self.bridge.scan_visible_page()
-            delay_s = max(0.2, min(3.0, (delay_ms or 350) / 1000.0))
-            candidates = []
-            for idx, item in enumerate(raw_classes):
-                course = CourseClass.from_dict(item)
-                if fetch_breakdowns and course.kch_id and course.jxb_id:
-                    try:
-                        bd_dict = self.bridge.fetch_breakdown(course.kch_id, course.jxb_id)
-                        course.breakdown = Breakdown.from_dict(bd_dict)
-                    except Exception:
-                        course.breakdown = None
-                    if idx < len(raw_classes) - 1:
-                        time.sleep(delay_s)
-                prob = compute_course_probability(course)
-                slots = [s.to_dict() for s in parse_schedule(course.schedule_text)]
-                candidates.append(
-                    {
-                        **course.to_dict(),
-                        "slots": slots,
-                        "probability": prob.to_dict(),
-                    }
-                )
+            candidates = self._live_candidates(self.bridge.scan_visible_page(), fetch_breakdowns, delay_ms)
             return {"ok": True, "candidates": candidates}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -428,6 +512,13 @@ class HelperAPI:
     def update_desire(self, jxb_id: str, desire: str, sync_same_course: bool = False) -> dict[str, Any]:
         ok = self.storage.update_desire(jxb_id, desire, sync_same_course=sync_same_course)
         return {"ok": ok, "state": self.get_app_state()}
+
+    def update_manual_preset(self, jxb_id: str, manual_preset: bool) -> dict[str, Any]:
+        if not isinstance(manual_preset, bool):
+            return {"ok": False, "error": "预制状态无效"}
+        if not self.storage.update_manual_preset(jxb_id, manual_preset):
+            return {"ok": False, "error": "未找到该教学班"}
+        return {"ok": True, "state": self.get_app_state()}
 
     def delete_course(self, jxb_id: str) -> dict[str, Any]:
         ok = self.storage.delete_course(jxb_id)
@@ -661,13 +752,15 @@ class HelperAPI:
                 if idx < len(plan["to_enroll"]) - 1:
                     time.sleep(delay_s)
 
-            # Verify final live selected list and sync portal UI
-            final_selected = []
-            try:
-                final_selected = self.bridge.fetch_selected_courses()
-            except Exception:
-                pass
-            self.reload_portal()
+            # The validated live list is already current when there were no changes.
+            final_selected = live_selected
+            if logs:
+                final_selected = []
+                try:
+                    final_selected = self.bridge.fetch_selected_courses()
+                except Exception:
+                    pass
+                self.reload_portal()
 
             return {
                 "ok": (drop_failures == 0 and enroll_failures == 0),

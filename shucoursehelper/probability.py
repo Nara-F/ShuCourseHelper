@@ -8,8 +8,8 @@ from .models import CourseClass
 
 @dataclass(frozen=True)
 class ProbabilityResult:
-    p: float | None               # Clamped [0.0, 1.0], None when breakdown not yet fetched
-    p_raw: float | None           # Unclamped ratio, None when denominator==0 or unfetched
+    p: float | None               # Clamped [0.0, 1.0], None when unknown
+    p_raw: float | None           # Unclamped ratio, None when a ratio isn't used
     remaining_for_plan: int | None
     total_quota: int
     senior_count: int | None
@@ -41,6 +41,7 @@ def compute_course_probability(course: CourseClass) -> ProbabilityResult:
         p = (总名额 - 高年级名额 - 预置已选名额) / (培养方案已选人数)
 
     Edge-case conventions:
+    - Manually marked preset: p=1.0, regardless of breakdown availability or quota.
     - Breakdown missing: returns p=None (caller may treat as neutral fallback when ranking).
     - Numerator <= 0: p=0.0 (no remaining quota for 培养方案 students).
     - Numerator > 0 and 培养方案已选人数 == 0: p=1.0 (quota available and zero competition).
@@ -48,66 +49,49 @@ def compute_course_probability(course: CourseClass) -> ProbabilityResult:
     """
     total_quota = max(0, int(course.capacity or 0))
     bd = course.breakdown
+    p_raw = None
     if bd is None:
-        return ProbabilityResult(
-            p=None,
-            p_raw=None,
-            remaining_for_plan=None,
-            total_quota=total_quota,
-            senior_count=None,
-            preset_count=None,
-            plan_count=None,
-            has_breakdown=False,
-            formula_text=f"({total_quota} - ? - ?) / ?",
-            note="尚未获取人数明细，请先刷新人数明细",
-        )
+        senior = preset = plan = remaining = None
+        p = None
+        formula_text = f"({total_quota} - ? - ?) / ?"
+        note = "尚未获取人数明细，请先刷新人数明细"
+    else:
+        senior = max(0, int(bd.senior_count or 0))
+        preset = max(0, int(bd.preset_count or 0))
+        plan = max(0, int(bd.plan_count or 0))
+        remaining = total_quota - senior - preset
+        formula = f"({total_quota} - {senior} - {preset}) / {plan}"
 
-    senior = max(0, int(bd.senior_count or 0))
-    preset = max(0, int(bd.preset_count or 0))
-    plan = max(0, int(bd.plan_count or 0))
-    remaining = total_quota - senior - preset
+        if remaining <= 0:
+            p = 0.0
+            p_raw = (remaining / plan) if plan > 0 else 0.0
+            formula_text = f"{formula} = {remaining}/{plan} → 0.0%"
+            note = "总名额已被高年级与预置名额占满"
+        elif plan == 0:
+            p = 1.0
+            formula_text = f"{formula} → 100.0%"
+            note = "培养方案尚无人选且有剩余名额"
+        else:
+            p_raw = remaining / plan
+            p = min(1.0, max(0.0, p_raw))
+            formula_text = f"{formula} = {p_raw:.2f} → {p * 100:.1f}%"
+            note = "剩余名额充足（高于培养方案已选人数）" if p_raw >= 1.0 else ""
 
-    if remaining <= 0:
-        p_raw = (remaining / plan) if plan > 0 else 0.0
-        return ProbabilityResult(
-            p=0.0,
-            p_raw=p_raw,
-            remaining_for_plan=remaining,
-            total_quota=total_quota,
-            senior_count=senior,
-            preset_count=preset,
-            plan_count=plan,
-            has_breakdown=True,
-            formula_text=f"({total_quota} - {senior} - {preset}) / {plan} = {remaining}/{plan} → 0.0%",
-            note="总名额已被高年级与预置名额占满",
-        )
+    if course.manual_preset:
+        p = 1.0
+        p_raw = None
+        formula_text = "手动标记为预制 → 100.0%"
+        note = "按本地预制标记计算选上概率"
 
-    if plan == 0:
-        return ProbabilityResult(
-            p=1.0,
-            p_raw=None,
-            remaining_for_plan=remaining,
-            total_quota=total_quota,
-            senior_count=senior,
-            preset_count=preset,
-            plan_count=plan,
-            has_breakdown=True,
-            formula_text=f"({total_quota} - {senior} - {preset}) / 0 → 100.0%",
-            note="培养方案尚无人选且有剩余名额",
-        )
-
-    p_raw = remaining / plan
-    p_clamped = min(1.0, max(0.0, p_raw))
-    note = "剩余名额充足（高于培养方案已选人数）" if p_raw >= 1.0 else ""
     return ProbabilityResult(
-        p=p_clamped,
+        p=p,
         p_raw=p_raw,
         remaining_for_plan=remaining,
         total_quota=total_quota,
         senior_count=senior,
         preset_count=preset,
         plan_count=plan,
-        has_breakdown=True,
-        formula_text=f"({total_quota} - {senior} - {preset}) / {plan} = {p_raw:.2f} → {p_clamped * 100:.1f}%",
+        has_breakdown=bd is not None,
+        formula_text=formula_text,
         note=note,
     )

@@ -134,6 +134,7 @@ class CourseClass:
     source: str = "manual"      # live_search | page_scan | manual | demo
     created_at: str = ""
     updated_at: str = ""
+    manual_preset: bool = False
 
     def normalized_desire(self) -> DesireLevel:
         return DesireLevel.coerce(self.desire)
@@ -175,4 +176,5 @@ class CourseClass:
             source=str(data.get("source") or "manual").strip(),
             created_at=str(data.get("created_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
+            manual_preset=data.get("manual_preset") is True,
         )

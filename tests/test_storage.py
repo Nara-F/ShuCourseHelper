@@ -1,4 +1,6 @@
+import sqlite3
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -53,6 +55,55 @@ def test_storage_and_round2_mode(tmp_path: Path):
     assert r2["mode"] == "round2"
     assert r2["arrangements"] == []
     assert len(r2["courses"]) == 6
+
+
+def test_manual_preset_persists_per_class_and_updates_recommendations(tmp_path: Path):
+    db = tmp_path / "preset.sqlite3"
+    api = HelperAPI(storage=CourseStorage(db))
+    full = {
+        "jxb_id": "A", "kch_id": "K1", "kcmc": "测试课程", "capacity": 10,
+        "breakdown": {"preset_count": 10, "plan_count": 3},
+    }
+    sibling = {"jxb_id": "B", "kch_id": "K1", "kcmc": "测试课程"}
+    initial = api.import_courses([full, sibling])["state"]
+    assert initial["arrangements"][0]["jxb_ids"] == ["B"]
+
+    marked = api.update_manual_preset("A", True)["state"]
+    by_id = {course["jxb_id"]: course for course in marked["courses"]}
+    assert by_id["A"]["manual_preset"] is True
+    assert by_id["A"]["probability"]["p_percent"] == 100.0
+    assert by_id["A"]["probability"]["remaining_for_plan"] == 0
+    assert by_id["B"]["manual_preset"] is False
+    assert marked["arrangements"][0]["jxb_ids"] == ["A"]
+    assert marked["arrangements"][0]["joint_percent"] == 100.0
+
+    api.import_courses([full])
+    api.import_courses([{**sibling, "manual_preset": True}])
+    reopened = HelperAPI(storage=CourseStorage(db))
+    persisted = {course["jxb_id"]: course for course in reopened.get_app_state()["courses"]}
+    assert persisted["A"]["manual_preset"] is True
+    assert persisted["B"]["probability"]["p_percent"] == 100.0
+    assert persisted["B"]["probability"]["has_breakdown"] is False
+
+    unmarked = reopened.update_manual_preset("A", False)["state"]
+    by_id = {course["jxb_id"]: course for course in unmarked["courses"]}
+    assert by_id["A"]["manual_preset"] is False
+    assert by_id["A"]["probability"]["p_percent"] == 0.0
+    assert by_id["B"]["manual_preset"] is True
+    assert reopened.update_manual_preset("unknown", True)["ok"] is False
+
+
+def test_manual_preset_column_migrates_existing_rows(tmp_path: Path):
+    db = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE courses (jxb_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO courses (jxb_id) VALUES ('LEGACY')")
+
+    CourseStorage(db)
+    CourseStorage(db)
+    with sqlite3.connect(db) as conn:
+        row = conn.execute("SELECT jxb_id, manual_preset FROM courses").fetchone()
+    assert row == ("LEGACY", 0)
 
 
 def test_embedded_portal_can_reopen_after_native_back(tmp_path: Path):
@@ -185,6 +236,25 @@ def test_one_click_apply_rejects_offline_manual_class(tmp_path: Path):
     assert result["ok"] is False
     assert fake.drop_attempts == 0
     assert not fake.enrolled
+
+
+def test_one_click_apply_keeps_identical_schedule_without_extra_requests(tmp_path: Path):
+    storage = CourseStorage(tmp_path / "unchanged.sqlite3")
+    storage.upsert_course(CourseClass("J1", "K1", "课程", "课程-01", source="live_search"))
+    selected = [{"jxb_id": "J1", "kch_id": "K1"}]
+    api = HelperAPI(storage)
+    bridge = Mock()
+    bridge.fetch_selected_courses.return_value = selected
+    api.bridge = bridge
+
+    preview = api.preview_apply_arrangement(["J1"])
+    result = api.execute_apply_arrangement(["J1"], preview_token=preview["preview_token"])
+    assert result["ok"] and result["kept_total"] == 1
+    assert result["final_selected"] == selected
+    assert bridge.fetch_selected_courses.call_count == 2  # Preview and confirmation.
+    bridge.reload_portal.assert_not_called()
+    bridge.drop_course.assert_not_called()
+    bridge.enroll_course.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["added_drop", "preset_status", "manual_target"])

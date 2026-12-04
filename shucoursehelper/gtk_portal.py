@@ -114,6 +114,13 @@ class GtkPortalPane:
         self._on_gtk(self._view.reload)
 
     def evaluate_js(self, script: str) -> object:
+        return self._run_javascript(script, timeout_sec=5.0, await_promise=False)
+
+    def evaluate_async_js(self, body: str, timeout_sec: float) -> object:
+        """Run an async function body in the portal page and wait for its resolved value."""
+        return self._run_javascript(body, timeout_sec=timeout_sec, await_promise=True)
+
+    def _run_javascript(self, script: str, *, timeout_sec: float, await_promise: bool) -> object:
         if get_ident() == self._gtk_thread:
             raise RuntimeError("教务脚本需要在后台执行")
         if not self._started:
@@ -124,7 +131,10 @@ class GtkPortalPane:
 
         def finish(view: WebKit2.WebView, pending: Gio.AsyncResult) -> None:
             try:
-                value = view.evaluate_javascript_finish(pending)
+                if await_promise:
+                    value = view.call_async_javascript_function_finish(pending)
+                else:
+                    value = view.evaluate_javascript_finish(pending)
                 if value.is_undefined() or value.is_null():
                     result.set_result(None)
                 elif value.is_string():
@@ -134,11 +144,19 @@ class GtkPortalPane:
             except Exception as exc:
                 result.set_exception(exc)
 
+        def start() -> None:
+            if await_promise:
+                self._view.call_async_javascript_function(script, -1, None, None, None, cancellable, finish)
+            else:
+                self._view.evaluate_javascript(script, -1, None, None, cancellable, finish)
+
         try:
-            self._on_gtk(lambda: self._view.evaluate_javascript(script, -1, None, None, cancellable, finish))
-            return result.result(timeout=5)
+            self._on_gtk(start)
+            return result.result(timeout=timeout_sec)
         except TimeoutError:
             cancellable.cancel()
+            if await_promise:
+                raise TimeoutError(f"教务页面请求超时（>{timeout_sec:g}s）") from None
             raise TimeoutError("教务页响应超时，请尝试重新加载") from None
 
     def _on_gtk(self, action: Callable[[], _T]) -> _T:

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 import re
-import time
-import uuid
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+
+from .schedule_parser import SCHEDULE_SEGMENT_PATTERN, WEEKDAY_MAP
 
 SHU_PORTAL_URL = "https://jwxt.shu.edu.cn/"
 SHU_XK_PATH_KEYWORD = "zzxkyzb_cxZzxkYzbIndex.html"
@@ -142,38 +142,8 @@ JS_SCAN_VISIBLE_PAGE = r"""
 """
 
 
-def _wrap_async_job(job_id: str, async_body_js: str) -> str:
-    """Wrap an async JS body into a polled job stored in window.__SHU_HELPER_JOBS__."""
-    return f"""
-(function() {{
-  window.__SHU_HELPER_JOBS__ = window.__SHU_HELPER_JOBS__ || {{}};
-  const jobId = {json.dumps(job_id)};
-  window.__SHU_HELPER_JOBS__[jobId] = {{ done: false, ok: false, data: null, error: null }};
-  (async function() {{
-    try {{
-      const result = await (async function() {{
-        {async_body_js}
-      }})();
-      window.__SHU_HELPER_JOBS__[jobId] = {{ done: true, ok: true, data: result, error: null }};
-    }} catch (err) {{
-      window.__SHU_HELPER_JOBS__[jobId] = {{
-        done: true,
-        ok: false,
-        data: null,
-        error: (err && err.message) ? err.message : String(err)
-      }};
-    }}
-  }})();
-  return jobId;
-}})();
-"""
-
-
 class ShuPortalBridge:
-    """
-    Execute same-origin requests in the embedded SHU view.
-    Poll page-local jobs from Python to retrieve the results of async fetch calls.
-    """
+    """Execute same-origin requests in the embedded SHU view."""
 
     def __init__(self, portal: Any) -> None:
         self.portal = portal
@@ -188,31 +158,44 @@ class ShuPortalBridge:
             return json.loads(raw)
         return {}
 
-    def _run_async_job(self, async_body_js: str, timeout_sec: float = 30.0) -> dict[str, Any]:
-        job_id = f"job_{uuid.uuid4().hex[:12]}"
-        self.portal.evaluate_js(_wrap_async_job(job_id, async_body_js))
-
-        poll_js = f"""
-        (function() {{
-          const jobs = window.__SHU_HELPER_JOBS__ || {{}};
-          const job = jobs[{json.dumps(job_id)}];
-          if (!job) return JSON.stringify({{ done: true, ok: false, error: '任务状态丢失（可能页面已刷新或跳转）' }});
-          if (!job.done) return JSON.stringify({{ done: false }});
-          delete jobs[{json.dumps(job_id)}];
-          return JSON.stringify(job);
-        }})();
-        """
-
-        deadline = time.monotonic() + timeout_sec
-        while time.monotonic() < deadline:
-            res = self._eval_json(poll_js)
-            if res.get("done"):
-                if not res.get("ok"):
-                    raise RuntimeError(res.get("error") or "WebView 异步执行失败")
-                return res.get("data") if isinstance(res.get("data"), dict) else {"result": res.get("data")}
-            time.sleep(0.08)
-
-        raise TimeoutError(f"教务页面请求超时（>{timeout_sec:.0f}s）")
+    def _run_async_job(
+        self, async_body_js: str, timeout_sec: float = 30.0, *, request_timeout_sec: float = 0
+    ) -> dict[str, Any]:
+        result = self.portal.evaluate_async_js(
+            f"""
+            const requestTimeout = {round(request_timeout_sec * 1000)};
+            let fallbackTimer;
+            let requestSignal;
+            try {{
+              if (requestTimeout) {{
+                if (typeof AbortSignal.timeout === 'function') {{
+                  requestSignal = AbortSignal.timeout(requestTimeout);
+                }} else {{
+                  const controller = new AbortController();
+                  fallbackTimer = setTimeout(() => controller.abort(), requestTimeout);
+                  requestSignal = controller.signal;
+                }}
+              }}
+              const data = await (async function() {{
+                {async_body_js}
+              }})();
+              return {{ ok: true, data }};
+            }} catch (error) {{
+              const message = requestSignal?.aborted
+                ? '教务查询超时，请稍后重试'
+                : error?.message || String(error);
+              return {{ ok: false, error: message }};
+            }} finally {{
+              if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
+            }}
+            """,
+            timeout_sec,
+        )
+        if not isinstance(result, dict) or not result.get("ok"):
+            message = result.get("error") if isinstance(result, dict) else None
+            raise RuntimeError(message or "WebView 异步执行失败")
+        data = result.get("data")
+        return data if isinstance(data, dict) else {"result": data}
 
     def get_status(self) -> dict[str, Any]:
         try:
@@ -255,6 +238,7 @@ class ShuPortalBridge:
         const resp = await fetch(url, {{
           method: 'POST',
           credentials: 'same-origin',
+          signal: requestSignal,
           headers: {{
             'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
             'X-Requested-With': 'XMLHttpRequest'
@@ -309,10 +293,18 @@ class ShuPortalBridge:
           fetched_at: new Date().toISOString()
         }};
         """
-        return self._run_async_job(body_js, timeout_sec=20.0)
+        return self._run_async_job(body_js, timeout_sec=9.0, request_timeout_sec=7.0)
 
-    def search_courses(self, keyword: str, max_courses: int = 8) -> dict[str, Any]:
-        """Search courses via SHU's live PartDisplay + JxbWithKch APIs inside the WebView."""
+    def search_courses(
+        self,
+        keyword: str,
+        max_courses: int = 8,
+        *,
+        schedule_filter: dict[str, int] | None = None,
+        search_offset: int = 1,
+        exact_course: str = "",
+    ) -> dict[str, Any]:
+        """Search live courses and fetch matching teaching classes in the WebView."""
         body_js = f"""
         const val = (id) => ((document.getElementById(id) || {{}}).value || '');
         const xnm = val('xkxnm');
@@ -324,6 +316,10 @@ class ShuPortalBridge:
         const gnmkdm = new URLSearchParams(location.search).get('gnmkdm') || val('gnmkdmKey') || 'N253512';
         const kw = {json.dumps(keyword.strip())};
         const maxCourses = {int(max_courses)};
+        const exactCourse = {json.dumps(exact_course)};
+        const scheduleFilter = {json.dumps(schedule_filter or None)};
+        const startRow = {int(search_offset)};
+        const pageSize = 40;
 
         const baseParams = {{
           rwlx: val('rwlx'), xklc: val('xklc'), xkly: val('xkly'), bklx_id: val('bklx_id'),
@@ -349,42 +345,65 @@ class ShuPortalBridge:
         if (val('jxbzhkg') === '1') baseParams.zh = val('zh');
 
         const partParams = new URLSearchParams(Object.assign({{}}, baseParams, {{
-          kspage: '1',
-          jspage: '40'
+          kspage: String(startRow),
+          jspage: String(startRow + pageSize - 1)
         }}));
         if (kw) {{
           partParams.set('filter_list[0]', kw);
         }}
 
-        const partResp = await fetch('/jwglxt/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html?gnmkdm=' + encodeURIComponent(gnmkdm), {{
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {{
-            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-            'X-Requested-With': 'XMLHttpRequest'
-          }},
-          body: partParams.toString()
-        }});
-        if (!partResp.ok) throw new Error('课程列表查询失败 HTTP ' + partResp.status);
-        const partJson = await partResp.json();
-        if (!partJson || partJson === 0 || partJson.flag === '0') {{
-          throw new Error((partJson && partJson.msg) || '课程查询被拒绝，请确认登录态正常');
-        }}
-        const tmpList = partJson.tmpList || [];
-        if (tmpList.length === 0) {{
-          return {{ courses: [], classes: [] }};
+        async function queryJson(endpoint, params, label) {{
+          const res = await fetch('/jwglxt/xsxk/' + endpoint + '?gnmkdm=' + encodeURIComponent(gnmkdm), {{
+            method: 'POST',
+            credentials: 'same-origin',
+            signal: requestSignal,
+            headers: {{
+              'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+              'X-Requested-With': 'XMLHttpRequest'
+            }},
+            body: params.toString()
+          }});
+          if (!res.ok) {{
+            if (res.status === 429 || res.status === 401 || res.status === 403) {{
+              stopReason = res.status === 429
+                ? '教务请求过于频繁，请稍后再试'
+                : '教务登录状态已失效，请返回教务页确认';
+              throw new Error(stopReason);
+            }}
+            throw new Error(label + '失败（HTTP ' + res.status + '）');
+          }}
+          try {{
+            return await res.json();
+          }} catch (error) {{
+            if (requestSignal.aborted) throw error;
+            if (res.redirected) stopReason = '教务登录状态已失效，请返回教务页确认';
+            throw new Error(stopReason || label + '返回了无法识别的数据，请检查教务登录状态', {{ cause: error }});
+          }}
         }}
 
+        let stopReason = '';
+        const partJson = await queryJson('zzxkyzb_cxZzxkYzbPartDisplay.html', partParams, '课程列表查询');
+        if (!partJson || partJson.flag === false || String(partJson.flag) === '0') {{
+          throw new Error((partJson && partJson.msg) || '课程查询被拒绝，请确认登录态正常');
+        }}
+        if (!Array.isArray(partJson.tmpList)) {{
+          throw new Error('教务课程列表格式异常，请返回教务页确认登录状态');
+        }}
+        const tmpList = partJson.tmpList;
+
         // Group metadata by kch_id
-        const metaByJxb = {{}};
+        const metaByJxb = new Map();
         const courseMap = new Map();
         for (let i = 0; i < tmpList.length; i++) {{
           const m = tmpList[i];
-          if (!m || !m.kch_id) continue;
-          metaByJxb[m.jxb_id] = m;
-          if (!courseMap.has(m.kch_id) && courseMap.size < maxCourses) {{
-            courseMap.set(m.kch_id, {{
-              kch_id: m.kch_id,
+          const courseId = String(m?.kch_id ?? '').trim();
+          if (!courseId) continue;
+          if (exactCourse && courseId !== exactCourse) continue;
+          const classId = String(m.jxb_id ?? '').trim();
+          if (classId) metaByJxb.set(classId, m);
+          if (!courseMap.has(courseId)) {{
+            courseMap.set(courseId, {{ row: startRow + i, course: {{
+              kch_id: courseId,
               kcmc: m.kcmc || '',
               credits: parseFloat(m.xf || m.jxbxf || '0') || 0,
               cxbj: m.cxbj || '0',
@@ -392,16 +411,32 @@ class ShuPortalBridge:
               xxkbj: m.xxkbj || '0',
               dzm: m.dzm || '',
               kklxdm: m.kklxdm || val('kklxdm')
-            }});
+            }} }});
           }}
         }}
 
-        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-        const allClasses = [];
-        const courseEntries = Array.from(courseMap.values());
+        const cleanHtml = (s) => String(s || '')
+          .replace(/<br\\s*\\/?>/gi, '\\n').replace(/<[^>]+>/g, '')
+          .replace(/&(?:nbsp|#160|#x0*a0);/gi, ' ').trim();
+        const schedulePattern = new RegExp({json.dumps(SCHEDULE_SEGMENT_PATTERN)}, 'g');
+        const weekdays = {json.dumps(WEEKDAY_MAP)};
+        const clampPeriod = (period) => Math.max(1, Math.min(13, period));
+        const matchesSchedule = (schedule) => {{
+          if (!scheduleFilter) return true;
+          const {{ day, start_period, end_period, period_count }} = scheduleFilter;
+          for (const match of schedule.matchAll(schedulePattern)) {{
+            if (day && weekdays[match[1]] !== day) continue;
+            const a = Number(match[2]);
+            const b = Number(match[3] || match[2]);
+            const slotStart = clampPeriod(Math.min(a, b));
+            const slotEnd = clampPeriod(Math.max(a, b));
+            if (period_count && slotEnd - slotStart + 1 !== period_count) continue;
+            if (!start_period || (slotStart <= end_period && slotEnd >= start_period)) return true;
+          }}
+          return false;
+        }};
 
-        for (let ci = 0; ci < courseEntries.length; ci++) {{
-          const cm = courseEntries[ci];
+        async function loadClasses(cm) {{
           const jxbParams = new URLSearchParams(Object.assign({{}}, baseParams, {{
             kch_id: cm.kch_id,
             cxbj: cm.cxbj,
@@ -410,63 +445,100 @@ class ShuPortalBridge:
           }}));
           if (kw) jxbParams.set('filter_list[0]', kw);
 
-          const jxbResp = await fetch('/jwglxt/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html?gnmkdm=' + encodeURIComponent(gnmkdm), {{
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: {{
-              'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-              'X-Requested-With': 'XMLHttpRequest'
-            }},
-            body: jxbParams.toString()
-          }});
-          if (!jxbResp.ok) continue;
-          const jxbList = await jxbResp.json();
-          if (Array.isArray(jxbList)) {{
-            for (let j = 0; j < jxbList.length; j++) {{
-              const d = jxbList[j];
-              const m = metaByJxb[d.jxb_id] || {{}};
-              // Parse jsxx like "10012632/朱亭锦/讲师"
-              let teacher_id = '', teacher = '', teacher_title = '';
-              if (d.jsxx) {{
-                const firstT = String(d.jsxx).split(';')[0];
-                const parts = firstT.split('/');
-                teacher_id = (parts[0] || '').trim();
-                teacher = (parts[1] || parts[0] || '').trim();
-                teacher_title = (parts[2] || '').trim();
-              }}
-              const cleanHtml = (s) => String(s || '').replace(/<br\\s*\\/?>/gi, '\\n').replace(/<[^>]+>/g, '').trim();
-              allClasses.push({{
-                jxb_id: d.jxb_id || m.jxb_id || '',
-                do_jxb_id: d.do_jxb_id || d.jxb_id || m.jxb_id || '',
-                kch_id: cm.kch_id,
-                kcmc: cm.kcmc || m.kcmc || '',
-                jxbmc: m.jxbmc || d.jxbmc || (cm.kcmc + '-' + (j + 1)),
-                credits: parseFloat(d.xf || cm.credits || '0') || 0,
-                teacher,
-                teacher_title,
-                teacher_id,
-                schedule_text: cleanHtml(d.sksj),
-                location: cleanHtml(d.jxdd),
-                campus: d.xqumc || '',
-                college: d.kkxymc || '',
-                remark: cleanHtml(d.xkbz),
-                teaching_mode: d.jxms || '',
-                capacity: parseInt(d.jxbrl || '0', 10) || 0,
-                ref_enrolled: parseInt(d.yxzrs || '0', 10) || 0,
-                kklxdm: m.kklxdm || cm.kklxdm || val('kklxdm'),
-                xkkz_id: xkkz_id,
-                cxbj: cm.cxbj || '0',
-                xxkbj: cm.xxkbj || '0',
-                source: 'live_search'
-              }});
+          const jxbList = await queryJson('zzxkyzbjk_cxJxbWithKchZzxkYzb.html', jxbParams, '教学班查询');
+          if (!Array.isArray(jxbList)) throw new Error(jxbList?.msg || '教务教学班数据格式异常');
+          const classes = [];
+          for (let j = 0; j < jxbList.length; j++) {{
+            const d = jxbList[j];
+            const classId = String(d?.jxb_id ?? '').trim();
+            if (!classId) continue;
+            const m = metaByJxb.get(classId) || {{}};
+            const schedule = cleanHtml(d.sksj) || cleanHtml(m.sksj);
+            if (!matchesSchedule(schedule)) continue;
+            // Parse jsxx like "10012632/朱亭锦/讲师"
+            let teacher_id = '', teacher = '', teacher_title = '';
+            if (d.jsxx) {{
+              const firstT = String(d.jsxx).split(';')[0];
+              const parts = firstT.split('/');
+              teacher_id = (parts[0] || '').trim();
+              teacher = (parts[1] || parts[0] || '').trim();
+              teacher_title = (parts[2] || '').trim();
             }}
+            classes.push({{
+              jxb_id: classId,
+              do_jxb_id: d.do_jxb_id || d.jxb_id || m.jxb_id || '',
+              kch_id: cm.kch_id,
+              kcmc: cm.kcmc || m.kcmc || '',
+              jxbmc: m.jxbmc || d.jxbmc || (cm.kcmc + '-' + (j + 1)),
+              credits: parseFloat(d.xf || cm.credits || '0') || 0,
+              teacher,
+              teacher_title,
+              teacher_id,
+              schedule_text: schedule,
+              location: cleanHtml(d.jxdd),
+              campus: d.xqumc || '',
+              college: d.kkxymc || '',
+              remark: cleanHtml(d.xkbz),
+              teaching_mode: d.jxms || '',
+              capacity: parseInt(d.jxbrl || '0', 10) || 0,
+              ref_enrolled: parseInt(d.yxzrs || '0', 10) || 0,
+              kklxdm: m.kklxdm || cm.kklxdm || val('kklxdm'),
+              xkkz_id: xkkz_id,
+              cxbj: cm.cxbj || '0',
+              xxkbj: cm.xxkbj || '0',
+              source: 'live_search'
+            }});
           }}
-          if (ci < courseEntries.length - 1) await sleep(200);
+          return {{ course: cm, classes }};
         }}
 
-        return {{ courses: courseEntries, classes: allClasses }};
+        const courses = [];
+        const allClasses = [];
+        const failures = [];
+        const courseEntries = Array.from(courseMap.values());
+        const limit = Math.min(courseEntries.length, scheduleFilter ? 16 : maxCourses);
+        let ci = 0;
+        let nextStart = 0;
+
+        // Read-only requests can overlap without starting them in a burst.
+        while (ci < limit && courses.length < maxCourses && !stopReason && !requestSignal.aborted) {{
+          const count = Math.min(3, limit - ci, maxCourses - courses.length);
+          const pending = [];
+          for (let j = 0; j < count; j++) {{
+            const wait = nextStart - performance.now();
+            if (wait > 0) await new Promise(resolve => setTimeout(resolve, Math.ceil(wait)));
+            if (stopReason || requestSignal.aborted) break;
+            nextStart = performance.now() + 200;
+            const {{ course }} = courseEntries[ci++];
+            pending.push(loadClasses(course).catch(error => ({{
+              error: requestSignal.aborted ? '教务查询超时' : error.message
+            }})));
+          }}
+          for (const result of await Promise.all(pending)) {{
+            if (result.error) {{
+              failures.push(result.error);
+            }} else if (!scheduleFilter || result.classes.length) {{
+              courses.push(result.course);
+              allClasses.push(...result.classes);
+            }}
+          }}
+        }}
+
+        const interrupted = stopReason || (requestSignal.aborted ? '教务查询超时，请稍后重试' : '');
+        const warning = interrupted || (failures.length
+          ? '有 ' + failures.length + ' 门课程的教学班查询失败：' + failures[0]
+          : '');
+        if (warning && !courses.length && (interrupted || failures.length === ci)) {{
+          throw new Error(warning);
+        }}
+        let nextOffset = null;
+        if (!exactCourse && !interrupted) {{
+          if (ci < courseEntries.length) nextOffset = courseEntries[ci].row;
+          else if (tmpList.length >= pageSize) nextOffset = startRow + pageSize;
+        }}
+        return {{ courses, classes: allClasses, next_offset: nextOffset, warning }};
         """
-        return self._run_async_job(body_js, timeout_sec=45.0)
+        return self._run_async_job(body_js, timeout_sec=20.0, request_timeout_sec=14.0)
 
     def fetch_selected_courses(self) -> list[dict[str, Any]]:
         """Fetch live currently selected courses directly from SHU ChoosedDisplay API."""
@@ -541,8 +613,10 @@ class ShuPortalBridge:
         return list(res.get("selected") or [])
 
     def resolve_fresh_do_jxb_id(self, kch_id: str, jxb_id: str) -> dict[str, Any]:
-        """Re-query JxbWithKch right before enrolling so do_jxb_id is guaranteed fresh."""
-        res = self.search_courses(kch_id, max_courses=3)
+        """Refresh the enrollment identifier by expanding only the exact course code."""
+        if not kch_id or not jxb_id:
+            return {}
+        res = self.search_courses(kch_id, max_courses=1, exact_course=kch_id)
         for cls in res.get("classes") or []:
             if cls.get("jxb_id") == jxb_id:
                 return cls

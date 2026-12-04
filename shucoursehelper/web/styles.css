@@ -190,7 +190,6 @@ input[type="checkbox"] { accent-color: var(--primary); }
 .input::placeholder { color: #68786d; }
 .input:focus, .select:focus { border-color: var(--primary); }
 .input-sm { inline-size: 78px; }
-.flex-1 { flex: 1 1 235px; }
 
 .page { padding-block: 25px 32px; }
 .workspace-intro {
@@ -594,6 +593,12 @@ input[type="checkbox"] { accent-color: var(--primary); }
 .modal-footer { flex-wrap: wrap; justify-content: flex-end; background: var(--surface-alt); border-block-start: 1px solid var(--border); }
 .modal-footer > .muted, .apply-delay { margin-inline-end: auto; }
 .form-row, .import-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.live-search-fields { align-items: end; }
+.search-field { display: grid; gap: 4px; color: var(--muted); font-size: 0.8125rem; }
+.search-keyword { flex: 1 1 180px; }
+.search-time-filter { min-inline-size: 0; margin: 0; padding: 4px 8px 0; border: 1px solid var(--border); border-radius: 8px; }
+.search-time-filter legend { padding-inline: 4px; color: var(--muted); font-size: 0.8125rem; }
+.search-time-hint { margin-block: 6px 10px; }
 .checkbox-inline, .inline-field { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 0.8125rem; }
 .checkbox-inline input { margin: 0; }
 .import-toolbar { margin-block: 12px; padding: 8px; border-radius: 8px; background: var(--surface-alt); }
@@ -604,6 +609,8 @@ input[type="checkbox"] { accent-color: var(--primary); }
 .manual-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 .manual-grid label { display: grid; align-content: start; gap: 5px; color: var(--muted); font-size: 0.8125rem; }
 .manual-grid .span-2 { grid-column: span 2; }
+.manual-grid .manual-preset { display: flex; align-self: end; min-block-size: 24px; }
+.detail-preset { min-block-size: 24px; }
 .manual-grid textarea { resize: vertical; }
 .manual-actions { justify-content: flex-end; margin-block-start: 12px; }
 .detail-kv { display: grid; grid-template-columns: minmax(75px, max-content) minmax(0, 1fr); gap: 8px 12px; overflow-wrap: anywhere; }

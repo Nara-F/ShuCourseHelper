@@ -22,11 +22,31 @@ def launch_app(db_path: Path | None = None, debug: bool = False) -> None:
     main_window = webview.create_window(
         title="ShuCourseHelper · 上海大学本研一体化选课助手",
         url=WEB_INDEX.as_uri(),
-        js_api=api,
         width=1380,
         height=880,
-        min_size=(1060, 680),
+        min_size=(760, 600),
         text_select=True,
+    )
+    # Passing the entire API object would make pywebview inspect SQLite and native GTK objects.
+    main_window.expose(
+        api.get_app_state,
+        api.set_mode,
+        api.get_portal_status,
+        api.show_portal_window,
+        api.hide_portal_window,
+        api.toggle_portal_window,
+        api.reload_portal,
+        api.search_live_courses,
+        api.scan_portal_page,
+        api.fetch_live_selected,
+        api.refresh_pool_breakdowns,
+        api.import_courses,
+        api.update_desire,
+        api.delete_course,
+        api.clear_courses,
+        api.load_demo_data,
+        api.preview_apply_arrangement,
+        api.execute_apply_arrangement,
     )
 
     portal_window = webview.create_window(

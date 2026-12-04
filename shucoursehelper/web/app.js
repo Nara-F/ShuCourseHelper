@@ -1,7 +1,6 @@
 (() => {
   'use strict';
 
-  const PERIOD_HEIGHT = 46;
   const DAYS = ['星期一', '星期二', '星期三', '星期四', '星期五', '星期六', '星期日'];
 
   const appState = {
@@ -15,7 +14,8 @@
     liveCandidates: [],
     scanCandidates: [],
     detailJxbId: null,
-    pendingApplyJxbIds: null,
+    applyPreview: null,
+    applying: false,
   };
 
   // -------------------------
@@ -38,11 +38,12 @@
   }
 
   function toast(msg, type = 'info') {
-    const box = document.getElementById('toast-box');
+    const dialog = document.querySelector('dialog[open]');
+    const box = dialog ? dialog.querySelector('.modal-toast') : document.getElementById('toast-box');
     const el = document.createElement('div');
     el.className = `toast ${type}`;
     el.textContent = msg;
-    box.appendChild(el);
+    box.replaceChildren(el);
     setTimeout(() => el.remove(), 3400);
   }
 
@@ -60,8 +61,8 @@
   }
 
   function pText(prob) {
-    if (!prob || prob.p === null || prob.p === undefined) return 'p:待采';
-    return `p:${prob.p_percent.toFixed(0)}%`;
+    if (!prob || prob.p === null || prob.p === undefined) return '待采集';
+    return `${prob.p_percent.toFixed(0)}%`;
   }
 
   // -------------------------
@@ -69,6 +70,7 @@
   // -------------------------
   function applyAppState(st) {
     if (!st) return;
+    const preview = appState.arrangements.find((arr) => arr.rank === appState.previewRank);
     appState.mode = st.mode || 'round1';
     appState.portalVisible = Boolean(st.portal_visible);
     appState.courses = st.courses || [];
@@ -79,9 +81,11 @@
       if (appState.activeTab === 'arrangements') {
         appState.activeTab = 'pool';
       }
-    } else if (appState.previewRank !== null) {
-      const stillExists = appState.arrangements.some((a) => a.rank === appState.previewRank);
-      if (!stillExists) appState.previewRank = null;
+    } else if (preview) {
+      const previewIds = new Set(preview.jxb_ids);
+      const matching = appState.arrangements.find((arr) => arr.jxb_ids.length === previewIds.size
+        && arr.jxb_ids.every((id) => previewIds.has(id)));
+      appState.previewRank = matching?.rank ?? null;
     }
 
     renderModeUI();
@@ -91,18 +95,16 @@
   }
 
   function renderModeUI() {
-    document.getElementById('btn-mode-round1').classList.toggle('active', appState.mode === 'round1');
-    document.getElementById('btn-mode-round2').classList.toggle('active', appState.mode === 'round2');
-
-    const tabArr = document.getElementById('tab-arrangements');
-    const tabR2 = document.getElementById('tab-round2');
-    if (appState.mode === 'round2') {
-      tabArr.classList.add('hidden');
-      tabR2.classList.remove('hidden');
-    } else {
-      tabArr.classList.remove('hidden');
-      tabR2.classList.add('hidden');
-    }
+    document.querySelectorAll('.mode-btn').forEach((button) => {
+      const current = button.dataset.mode === appState.mode;
+      button.classList.toggle('active', current);
+      button.setAttribute('aria-pressed', String(current));
+    });
+    const secondRound = appState.mode === 'round2';
+    document.getElementById('tab-arrangements').classList.toggle('hidden', secondRound);
+    document.getElementById('tab-round2').classList.toggle('hidden', !secondRound);
+    document.getElementById('sidebar-description').textContent = secondRound
+      ? '查看已导入教学班的名额' : '预览无冲突的课程组合';
 
     switchSidebarTab(appState.activeTab);
   }
@@ -113,16 +115,19 @@
     appState.activeTab = tab;
 
     document.querySelectorAll('#sidebar-tabs .tab-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.tab === tab);
-    });
-    ['arrangements', 'pool', 'round2'].forEach((id) => {
-      document.getElementById(`pane-${id}`).classList.toggle('active', id === tab);
+      setTabSelection(b, b.dataset.tab === tab);
     });
   }
 
+  function setTabSelection(button, selected) {
+    button.classList.toggle('active', selected);
+    button.setAttribute('aria-selected', String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    document.getElementById(button.getAttribute('aria-controls')).classList.toggle('active', selected);
+  }
+
   function renderPortalButton() {
-    const btn = document.getElementById('btn-toggle-portal');
-    btn.textContent = appState.portalVisible ? '🌐 隐藏教务窗口' : '🌐 打开教务登录窗';
+    document.getElementById('portal-action-label').textContent = appState.portalVisible ? '隐藏教务' : '打开教务';
   }
 
   window.onPortalVisibilityChanged = (visible) => {
@@ -231,51 +236,28 @@
     const viewBadge = document.getElementById('view-indicator');
     const exitBtn = document.getElementById('btn-exit-preview');
 
-    let visibleCourses = appState.courses;
-    if (appState.previewRank !== null && appState.mode === 'round1') {
-      const arr = appState.arrangements.find((a) => a.rank === appState.previewRank);
-      if (arr) {
-        const idSet = new Set(arr.jxb_ids);
-        visibleCourses = appState.courses.filter((c) => idSet.has(c.jxb_id));
-        viewBadge.textContent = `✨ 预览排列 #${arr.rank}（${arr.total_count} 门 · ${arr.total_credits} 学分 · 联合概率 ${arr.joint_percent}%）`;
-        viewBadge.classList.add('previewing');
-        exitBtn.classList.remove('hidden');
-      }
-    } else {
-      viewBadge.textContent =
-        appState.mode === 'round2'
-          ? '⏱ 二轮课表预览（全部预导入课程，含重叠）'
-          : '📋 全部预导入课表（含重叠）';
-      viewBadge.classList.remove('previewing');
-      exitBtn.classList.add('hidden');
-    }
+    const preview = appState.arrangements.find((arr) => arr.rank === appState.previewRank);
+    const visibleCourses = preview
+      ? appState.courses.filter((course) => preview.jxb_ids.includes(course.jxb_id)) : appState.courses;
+    viewBadge.textContent = preview
+      ? `预览排列 #${preview.rank} · ${preview.total_count} 门 · ${preview.total_credits} 学分 · 联合概率 ${preview.joint_percent}%`
+      : appState.mode === 'round2' ? '二轮 · 全部预导入课程' : '全部预导入课程';
+    viewBadge.classList.toggle('previewing', Boolean(preview));
+    exitBtn.classList.toggle('hidden', !preview);
+    document.getElementById('btn-clear-all').disabled = !appState.courses.length;
 
-    // Count kch duplicates among visibleCourses
-    const kchCounts = {};
+    const kchCounts = new Map();
     for (const c of visibleCourses) {
-      if (c.kch_id) kchCounts[c.kch_id] = (kchCounts[c.kch_id] || 0) + 1;
+      if (c.kch_id) kchCounts.set(c.kch_id, (kchCounts.get(c.kch_id) || 0) + 1);
     }
-
-    // Summary chips
-    const distinctKch = Object.keys(kchCounts).length;
-    const mustCount = visibleCourses.filter((c) => c.desire === 'must').length;
-    const sameKchDups = Object.values(kchCounts).filter((n) => n > 1).length;
-    const timeConflictCourses = visibleCourses.filter((c) =>
+    const timeConflictCourses = appState.courses.filter((c) =>
       (c.conflicts || []).some((cf) => cf.reasons.includes('time_overlap'))
     ).length;
-
-    const chips = [
-      `<span class="chip">教学班 ${visibleCourses.length}</span>`,
-      `<span class="chip">课程数 ${distinctKch}</span>`,
-      mustCount ? `<span class="chip chip-red">★特别想要 ${mustCount}</span>` : '',
-      sameKchDups ? `<span class="chip chip-purple">同课号候选 ${sameKchDups} 门</span>` : '',
-      timeConflictCourses && appState.previewRank === null
-        ? `<span class="chip chip-red">⚡含时间重叠 ${timeConflictCourses} 班</span>`
-        : '',
-    ]
-      .filter(Boolean)
-      .join('');
-    document.getElementById('summary-chips').innerHTML = chips;
+    document.getElementById('stat-classes').textContent = appState.courses.length;
+    document.getElementById('stat-courses').textContent = new Set(appState.courses.map((c) => c.kch_id).filter(Boolean)).size;
+    const statConflicts = document.getElementById('stat-conflicts');
+    statConflicts.textContent = timeConflictCourses;
+    statConflicts.classList.toggle('has-conflicts', timeConflictCourses > 0);
 
     // Build events grouped by day 1..7
     const dayEvents = { 1: [], 2: [], 3: [], 4: [], 5: [], 6: [], 7: [] };
@@ -296,9 +278,15 @@
       }
     }
 
+    const hasScheduledClasses = Object.values(dayEvents).some((events) => events.length);
+    document.getElementById('timetable-empty').classList.toggle('hidden', hasScheduledClasses);
+    document.getElementById('timetable-empty-text').textContent = visibleCourses.length
+      ? '当前课程没有可显示的上课时间。' : '导入课程后，可在这里预览每周安排。';
+    document.getElementById('btn-empty-import').classList.toggle('hidden', visibleCourses.length > 0);
+
     let html = `<div class="tt-corner">节次</div>`;
     for (let d = 0; d < 7; d++) {
-      html += `<div class="tt-day-head">${DAYS[d]}</div>`;
+      html += `<div class="tt-day-head${d >= 5 ? ' is-weekend' : ''}">${DAYS[d]}</div>`;
     }
 
     // Period labels column
@@ -311,19 +299,21 @@
     // 7 Day columns
     for (let d = 1; d <= 7; d++) {
       const laidOut = layoutDayEvents(dayEvents[d]);
-      html += `<div class="tt-day-col">`;
+      html += `<div class="tt-day-col${d >= 6 ? ' is-weekend' : ''}">`;
       for (const ev of laidOut) {
         const c = ev.course;
-        const top = (ev.start - 1) * PERIOD_HEIGHT + 2;
-        const height = Math.max(PERIOD_HEIGHT - 4, (ev.end - ev.start + 1) * PERIOD_HEIGHT - 4);
+        const periodSpan = ev.end - ev.start + 1;
+        const packed = ev.totalCols > 1;
         const widthPct = 100 / ev.totalCols;
         const leftPct = ev.col * widthPct;
-        const isSameKch = c.kch_id && kchCounts[c.kch_id] > 1;
+        const isSameKch = c.kch_id && kchCounts.get(c.kch_id) > 1;
         const prob = c.probability;
 
         const cls = [
           'tt-card',
-          `desire-${c.desire || 'normal'}`,
+          `desire-${esc(c.desire || 'normal')}`,
+          periodSpan === 1 ? 'is-short' : '',
+          packed ? 'is-packed' : '',
           ev.hasRealTimeConflict ? 'is-time-conflict' : '',
           isSameKch ? 'is-same-kch' : '',
         ]
@@ -331,29 +321,30 @@
           .join(' ');
 
         const badges = [];
-        badges.push(`<span class="mini-pill ${pBadgeClass(prob?.p)}">${pText(prob)}</span>`);
+        badges.push(`<span class="mini-pill ${pBadgeClass(prob?.p)}" title="选上概率">${pText(prob)}</span>`);
         if (ev.hasRealTimeConflict) {
-          badges.push(`<span class="mini-pill mini-conflict">⚡重叠</span>`);
+          badges.push(`<span class="mini-pill mini-conflict" title="时间重叠">${packed ? '叠' : '重叠'}</span>`);
         } else if (ev.hasSplitWeekShare) {
-          badges.push(`<span class="mini-pill mini-split">错周</span>`);
+          badges.push(`<span class="mini-pill mini-split" title="同节次，周次错开">${packed ? '错' : '错周'}</span>`);
         }
         if (isSameKch) {
-          badges.push(`<span class="mini-pill mini-same">同课号</span>`);
+          badges.push(`<span class="mini-pill mini-same" title="同课号候选">${packed ? '同' : '同课号'}</span>`);
         }
 
         const suffixMatch = (c.jxbmc || '').match(/-\d+$/);
         const suffix = suffixMatch ? suffixMatch[0] : '';
 
         html += `
-          <div class="${cls}"
+          <button type="button" class="${cls}"
                data-jxb="${esc(c.jxb_id)}"
-               style="top:${top}px;height:${height}px;left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);"
+               style="--start:${ev.start - 1};--span:${periodSpan};inset-inline-start:calc(${leftPct}% + 2px);inline-size:calc(${widthPct}% - 4px);"
+               aria-label="${esc(c.jxbmc)}，${esc(c.teacher || '未知教师')}，${esc(ev.slot.raw)}，${esc(desireLabel(c.desire))}${ev.hasRealTimeConflict ? '，时间重叠' : ''}${ev.hasSplitWeekShare ? '，有错周课程' : ''}${isSameKch ? '，同课号候选' : ''}，选上概率${pText(prob)}"
                title="${esc(c.jxbmc)} | ${esc(c.teacher)} | ${esc(ev.slot.raw)}">
-            <div class="tt-card-title">${c.desire === 'must' ? '★' : ''}${esc(c.kcmc || c.jxbmc)}${esc(suffix)}</div>
-            <div class="tt-card-meta">${esc(c.teacher || '未知教师')} · ${esc(ev.slot.week_label || '')}</div>
-            ${height >= 72 ? `<div class="tt-card-meta">${esc(c.campus || '')} ${c.breakdown ? `实${c.breakdown.total_real}/${c.capacity}` : `${c.ref_enrolled}/${c.capacity}`}</div>` : ''}
-            <div class="tt-card-badges">${badges.join('')}</div>
-          </div>
+            <span class="tt-card-title">${c.desire === 'must' ? '★ ' : ''}${esc(c.kcmc || c.jxbmc)}${esc(suffix)}</span>
+            <span class="tt-card-meta">${esc(c.teacher || '未知教师')} · ${esc(ev.slot.week_label || '')}</span>
+            <span class="tt-card-meta">${esc(c.campus || '')} ${c.breakdown ? `实${c.breakdown.total_real}/${c.capacity}` : `${c.ref_enrolled}/${c.capacity}`}</span>
+            <span class="tt-card-badges">${badges.join('')}</span>
+          </button>
         `;
       }
       html += `</div>`;
@@ -380,7 +371,7 @@
       return;
     }
     if (!appState.courses.length) {
-      box.innerHTML = `<div class="empty-state">还没有预导入课程。<br/>点击右上角 <b>＋ 导入课程</b>，或先点课表上方 <b>加载示例</b> 体验排列推荐。</div>`;
+      box.innerHTML = `<div class="empty-state"><span class="plan-icon" aria-hidden="true"><i></i><i></i><i></i></span><strong>暂无排列建议</strong>导入课程后自动生成选课方案。</div>`;
       return;
     }
     if (!appState.arrangements.length) {
@@ -424,11 +415,11 @@
             </div>
             <div class="arr-courses">${rowsHtml}</div>
             <div class="arr-actions">
-              <button class="btn btn-xs btn-secondary btn-arr-preview" data-rank="${arr.rank}">
-                ${isPreview ? '✓ 正在课表预览' : '👁 课表预览'}
+              <button class="btn btn-xs btn-secondary btn-arr-preview" data-rank="${arr.rank}" aria-pressed="${isPreview}">
+                ${isPreview ? '正在预览' : '预览课表'}
               </button>
               <button class="btn btn-xs btn-primary btn-arr-apply" data-rank="${arr.rank}">
-                🚀 一键选取
+                一键选取
               </button>
             </div>
           </div>
@@ -453,7 +444,7 @@
 
     if (!list.length) {
       box.innerHTML = `<div class="empty-state">${
-        appState.courses.length ? '没有匹配的课程。' : '课程池为空，点击右上角 <b>＋ 导入课程</b> 添加候选课。'
+        appState.courses.length ? '没有匹配的课程。' : '尚未导入课程。'
       }</div>`;
       return;
     }
@@ -478,8 +469,8 @@
               <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>
             </div>
             <div class="pool-meta">
-              <div>🕒 ${esc((c.schedule_text || '未解析时间').replace(/\n/g, ' / '))}</div>
-              <div>📊 ${esc(bdLine)}</div>
+              <div>${esc((c.schedule_text || '未解析时间').replace(/\n/g, ' / '))}</div>
+              <div>${esc(bdLine)}</div>
               ${
                 sameConfs || timeConfs
                   ? `<div style="margin-top:3px;display:flex;gap:5px;flex-wrap:wrap">
@@ -490,7 +481,7 @@
               }
             </div>
             <div class="pool-foot">
-              <select class="select pool-desire-sel" data-jxb="${esc(c.jxb_id)}" style="padding:3px 6px;font-size:11.5px">
+              <select class="select pool-desire-sel" data-jxb="${esc(c.jxb_id)}" aria-label="${esc(c.jxbmc)}的想要程度">
                 <option value="must" ${c.desire === 'must' ? 'selected' : ''}>★ 特别想要</option>
                 <option value="normal" ${c.desire === 'normal' ? 'selected' : ''}>一般（默认）</option>
                 <option value="optional" ${c.desire === 'optional' ? 'selected' : ''}>可灵活丢弃</option>
@@ -532,10 +523,10 @@
                 <div class="pool-title">${esc(c.jxbmc)}</div>
                 <div class="muted">${esc(c.kch_id)} · ${esc(c.teacher)} · ${esc(c.campus)}</div>
               </div>
-              <span class="metric-tag ${tagCls}">${rem > 0 ? `余 ${rem}` : `超容 ${Math.abs(rem)}`}</span>
+              <span class="metric-tag ${tagCls}">${rem < 0 ? `超容 ${Math.abs(rem)}` : `余 ${rem}`}</span>
             </div>
             <div class="pool-meta">
-              <div>🕒 ${esc((c.schedule_text || '').replace(/\n/g, ' / '))}</div>
+              <div>${esc((c.schedule_text || '').replace(/\n/g, ' / '))}</div>
               <div>人数：${cur} / ${c.capacity} ${c.breakdown ? '（实时统计）' : '（列表参考）'}</div>
             </div>
           </div>
@@ -584,7 +575,7 @@
         <div class="detail-k">上课时间</div><div>${esc((c.schedule_text || '').replace(/\n/g, ' / '))}</div>
         <div class="detail-k">开课学院</div><div>${esc(c.college || '-')}</div>
         <div class="detail-k">选课备注</div><div>${esc(c.remark || '-')}</div>
-        <div class="detail-k">想要程度</div>
+        <label class="detail-k" for="detail-desire-sel">想要程度</label>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <select id="detail-desire-sel" class="select">
             <option value="must" ${c.desire === 'must' ? 'selected' : ''}>★ 特别想要</option>
@@ -606,7 +597,7 @@
       </div>
 
       <div>
-        <h4 style="margin:10px 0 6px;font-size:12.5px">重叠/冲突课程（含同课程号）</h4>
+        <h2 class="detail-subheading">冲突课程（含同课号）</h2>
         ${conflictHtml}
       </div>
     `;
@@ -637,13 +628,13 @@
       <table class="imp-table">
         <thead>
           <tr>
-            <th style="width:30px"></th>
-            <th>教学班 / 课程号</th>
-            <th>教师</th>
-            <th>上课时间 / 校区</th>
-            <th>实时人数明细</th>
-            <th>概率 p</th>
-            <th>想要程度</th>
+            <th scope="col">选择</th>
+            <th scope="col">教学班 / 课程号</th>
+            <th scope="col">教师</th>
+            <th scope="col">上课时间 / 校区</th>
+            <th scope="col">实时人数明细</th>
+            <th scope="col">选上概率</th>
+            <th scope="col">想要程度</th>
           </tr>
         </thead>
         <tbody>
@@ -657,7 +648,7 @@
                 : `参考 ${c.ref_enrolled}/${c.capacity}`;
               return `
                 <tr>
-                  <td><input type="checkbox" class="${checkPrefix}-chk" data-idx="${idx}" /></td>
+                  <td><input type="checkbox" class="${checkPrefix}-chk" data-idx="${idx}" aria-label="选择 ${esc(c.jxbmc)}" /></td>
                   <td>
                     <div style="font-weight:700">${esc(c.jxbmc)} ${already ? '<span class="mini-pill mini-p-high">已在课表</span>' : ''}</div>
                     <div class="muted">${esc(c.kch_id)} · ${c.credits} 学分</div>
@@ -667,7 +658,7 @@
                   <td>${bdTxt}</td>
                   <td><span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span></td>
                   <td>
-                    <select class="select ${checkPrefix}-desire" data-idx="${idx}" style="padding:3px 6px">
+                    <select class="select ${checkPrefix}-desire" data-idx="${idx}" aria-label="${esc(c.jxbmc)} 的想要程度">
                       <option value="must">特别想要</option>
                       <option value="normal" selected>一般</option>
                       <option value="optional">可灵活丢弃</option>
@@ -698,6 +689,10 @@
     footer.classList.remove('hidden');
     const prefix = tab === 'live-search' ? 'live' : 'scan';
     const count = document.querySelectorAll(`.${prefix}-chk:checked`).length;
+    const total = document.querySelectorAll(`.${prefix}-chk`).length;
+    const selectAll = document.getElementById(`${prefix === 'live' ? 'imp' : 'scan'}-check-all`);
+    selectAll.checked = total > 0 && count === total;
+    selectAll.indeterminate = count > 0 && count < total;
     document.getElementById('import-selected-count').textContent = `已勾选 ${count} 个教学班`;
   }
 
@@ -706,36 +701,42 @@
   // -------------------------
   async function openApplyPreview(rank) {
     const arr = appState.arrangements.find((a) => a.rank === rank);
-    if (!arr) return;
-    appState.pendingApplyJxbIds = arr.jxb_ids;
+    if (!arr || appState.applying) return;
+    const preview = { rank, ids: arr.jxb_ids, token: null };
+    appState.applyPreview = preview;
+    const dialog = document.getElementById('modal-apply');
+    const body = document.getElementById('apply-body');
+    const confirm = document.getElementById('btn-confirm-apply');
+    const isCurrent = () => dialog.open && appState.applyPreview === preview;
 
-    document.getElementById('apply-title').textContent = `🚀 一键选取排列 #${arr.rank}（高可用串行模式）`;
-    document.getElementById('apply-body').innerHTML = `<div class="empty-state">正在读取教务系统当前真实已选课表并计算退/选差异...</div>`;
-    document.getElementById('btn-confirm-apply').disabled = true;
-    document.getElementById('apply-footer').classList.remove('hidden');
+    document.getElementById('apply-title').textContent = `确认选课方案 #${arr.rank}`;
+    body.innerHTML = `<div class="empty-state" role="status">正在读取教务已选课程并计算变更…</div>`;
+    confirm.disabled = true;
     openModal('modal-apply');
 
     try {
-      const res = await api().preview_apply_arrangement(arr.jxb_ids);
-      if (!res.ok) {
-        document.getElementById('apply-body').innerHTML = `<div class="alert-box alert-danger">无法生成执行计划：${esc(res.error)}</div>`;
+      const res = await api().preview_apply_arrangement(preview.ids);
+      if (!isCurrent()) return;
+      if (!res.ok || !res.preview_token) {
+        body.innerHTML = `<div class="alert-box alert-danger" role="alert">无法生成执行计划。${esc(res.error || '请重新打开选课方案。')}</div>`;
         return;
       }
+      preview.token = res.preview_token;
       const plan = res.plan;
       let html = '';
       if (plan.has_preset_drop) {
-        html += `<div class="alert-box alert-danger">⚠️ <b>重要提醒：</b>将退选的课程中包含<strong>系统预置/系统调整</strong>课程！退选后可能失去预置优先级，请务必确认后再执行。</div>`;
+        html += `<div class="alert-box alert-danger">此方案将退选<strong>系统预置或调整的课程</strong>。退选后可能失去预置优先级。</div>`;
       } else {
-        html += `<div class="alert-box alert-info">系统将先按串行安全间隔自动退选冲突/同课号课程，随后刷新教学班参数并按「特别想要」优先顺序依次选课。</div>`;
+        html += `<div class="alert-box alert-info">确认后先退选下方列出的课程，再优先选择标记为「特别想要」的教学班。</div>`;
       }
 
-      html += `<div class="diff-section"><h4>🟢 保持不变（已选且教学班一致：${plan.keep.length} 门）</h4>`;
+      html += `<div class="diff-section"><h2>保留 · ${plan.keep.length} 门</h2>`;
       html += plan.keep.length
         ? plan.keep.map((k) => `<div class="diff-item keep">${esc(k.jxbmc)} (${esc(k.kch_id)}) · ${esc(k.teacher)}</div>`).join('')
         : `<div class="muted">无</div>`;
       html += `</div>`;
 
-      html += `<div class="diff-section"><h4>🔴 将自动退选（重复课程号 / 时间重叠：${plan.to_drop.length} 门）</h4>`;
+      html += `<div class="diff-section"><h2>退选 · ${plan.to_drop.length} 门</h2>`;
       html += plan.to_drop.length
         ? plan.to_drop
             .map(
@@ -749,7 +750,7 @@
         : `<div class="muted">无需退选任何课程</div>`;
       html += `</div>`;
 
-      html += `<div class="diff-section"><h4>🔵 将自动选入（${plan.to_enroll.length} 门）</h4>`;
+      html += `<div class="diff-section"><h2>选入 · ${plan.to_enroll.length} 门</h2>`;
       html += plan.to_enroll.length
         ? plan.to_enroll
             .map(
@@ -764,24 +765,40 @@
         : `<div class="muted">目标排列中的课程均已选上，无需重复选课。</div>`;
       html += `</div>`;
 
-      document.getElementById('apply-body').innerHTML = html;
-      document.getElementById('btn-confirm-apply').disabled = plan.to_drop.length === 0 && plan.to_enroll.length === 0;
+      body.innerHTML = html;
+      confirm.disabled = plan.to_drop.length === 0 && plan.to_enroll.length === 0;
     } catch (err) {
-      document.getElementById('apply-body').innerHTML = `<div class="alert-box alert-danger">加载失败：${esc(err.message)}</div>`;
+      if (isCurrent()) {
+        body.innerHTML = `<div class="alert-box alert-danger" role="alert">方案加载失败。${esc(err.message)}</div>`;
+      }
     }
   }
 
   async function runApplyExecution() {
-    if (!appState.pendingApplyJxbIds) return;
-    const delayMs = Math.max(600, parseInt(document.getElementById('apply-delay').value || '1000', 10));
-    const btn = document.getElementById('btn-confirm-apply');
-    btn.disabled = true;
-    document.getElementById('apply-body').innerHTML = `<div class="empty-state">⏳ 正在串行执行退课与选课（步间间隔 ${delayMs}ms，含自动重试），请勿关闭教务窗口...</div>`;
+    const preview = appState.applyPreview;
+    if (!preview?.token || appState.applying) return;
+    const dialog = document.getElementById('modal-apply');
+    const body = document.getElementById('apply-body');
+    const delay = document.getElementById('apply-delay');
+    const delayMs = Math.min(4000, Math.max(600, Number(delay.value) || 1000));
+    const closeButtons = dialog.querySelectorAll('[data-close]');
+    appState.applying = true;
+    appState.applyPreview = null;
+    dialog.setAttribute('closedby', 'none');
+    closeButtons.forEach((button) => { button.disabled = true; });
+    delay.disabled = true;
+    document.getElementById('btn-confirm-apply').disabled = true;
+    body.innerHTML = `<div class="empty-state" role="status">正在依次退课和选课。请保持教务窗口开启，等待结果。</div>`;
+    body.focus();
 
     try {
-      const res = await api().execute_apply_arrangement(appState.pendingApplyJxbIds, delayMs);
+      const res = await api().execute_apply_arrangement(preview.ids, delayMs, preview.token);
       if (res.error && !(res.logs || []).length) {
-        document.getElementById('apply-body').innerHTML = `<div class="alert-box alert-danger">执行中断：${esc(res.error)}</div>`;
+        body.innerHTML = `<div class="alert-box alert-danger" role="alert">执行中断。${esc(res.error)}</div>`;
+        if (res.preview_required) {
+          body.insertAdjacentHTML('beforeend', '<div class="apply-retry"><button type="button" class="btn btn-secondary">重新生成执行预览</button></div>');
+          body.querySelector('.apply-retry button').addEventListener('click', () => openApplyPreview(preview.rank));
+        }
         return;
       }
       const logsHtml = (res.logs || [])
@@ -795,15 +812,20 @@
         )
         .join('');
       const summaryCls = res.ok ? 'alert-info' : 'alert-danger';
-      document.getElementById('apply-body').innerHTML = `
-        <div class="alert-box ${summaryCls}">
+      body.innerHTML = `
+        <div class="alert-box ${summaryCls}" role="status">
           执行完成：保持 ${res.kept_total || 0} 门 · 退课 ${(res.drop_total || 0) - (res.drop_failures || 0)}/${res.drop_total || 0} 成功 · 选课 ${(res.enroll_total || 0) - (res.enroll_failures || 0)}/${res.enroll_total || 0} 成功。已自动刷新教务页面。
         </div>
         ${logsHtml || '<div class="muted">无变更操作。</div>'}
       `;
       toast(res.ok ? '排列一键选取全部成功！' : '执行完成，部分条目失败请查看详情', res.ok ? 'ok' : 'warn');
     } catch (err) {
-      document.getElementById('apply-body').innerHTML = `<div class="alert-box alert-danger">执行异常：${esc(err.message)}</div>`;
+      body.innerHTML = `<div class="alert-box alert-danger" role="alert">执行异常。${esc(err.message)}</div>`;
+    } finally {
+      appState.applying = false;
+      dialog.setAttribute('closedby', 'any');
+      closeButtons.forEach((button) => { button.disabled = false; });
+      delay.disabled = false;
     }
   }
 
@@ -811,10 +833,31 @@
   // Modal Utilities & Events
   // -------------------------
   function openModal(id) {
-    document.getElementById(id).classList.remove('hidden');
+    const dialog = document.getElementById(id);
+    if (!dialog.open) dialog.showModal();
   }
   function closeModal(id) {
-    document.getElementById(id).classList.add('hidden');
+    if (id === 'modal-apply' && appState.applying) return;
+    document.getElementById(id).close();
+  }
+
+  function bindTabKeys(list) {
+    list.addEventListener('keydown', (event) => {
+      const tabs = [...list.querySelectorAll('[role="tab"]:not(.hidden)')];
+      const current = tabs.indexOf(event.target);
+      if (current === -1) return;
+      let index;
+      switch (event.key) {
+        case 'ArrowLeft': index = (current + tabs.length - 1) % tabs.length; break;
+        case 'ArrowRight': index = (current + 1) % tabs.length; break;
+        case 'Home': index = 0; break;
+        case 'End': index = tabs.length - 1; break;
+        default: return;
+      }
+      event.preventDefault();
+      tabs[index].focus();
+      tabs[index].click();
+    });
   }
 
   function bindEvents() {
@@ -822,10 +865,28 @@
     document.querySelectorAll('[data-close]').forEach((btn) => {
       btn.addEventListener('click', () => closeModal(btn.dataset.close));
     });
-    document.querySelectorAll('.modal-backdrop').forEach((bg) => {
-      bg.addEventListener('click', (e) => {
-        if (e.target === bg) closeModal(bg.id);
+    document.querySelectorAll('dialog').forEach((dialog) => {
+      dialog.insertAdjacentHTML('beforeend', '<div class="toast-box modal-toast" role="status"></div>');
+      if ('closedBy' in HTMLDialogElement.prototype) return;
+      // Require both ends of the gesture to be on the backdrop in older WebViews.
+      let pressedOutside = false;
+      function outside(event) {
+        const rect = dialog.getBoundingClientRect();
+        return event.clientX < rect.left || event.clientX > rect.right
+          || event.clientY < rect.top || event.clientY > rect.bottom;
+      }
+      dialog.addEventListener('pointerdown', (event) => { pressedOutside = outside(event); });
+      dialog.addEventListener('pointerup', (event) => {
+        if (pressedOutside && outside(event)) closeModal(dialog.id);
+        pressedOutside = false;
       });
+    });
+    const applyDialog = document.getElementById('modal-apply');
+    applyDialog.addEventListener('cancel', (event) => {
+      if (appState.applying) event.preventDefault();
+    });
+    applyDialog.addEventListener('close', () => {
+      if (!applyDialog.open) appState.applyPreview = null;
     });
 
     // Mode switch
@@ -841,6 +902,7 @@
     document.querySelectorAll('#sidebar-tabs .tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => switchSidebarTab(btn.dataset.tab));
     });
+    document.querySelectorAll('[role="tablist"]').forEach(bindTabKeys);
 
     // Topbar actions
     document.getElementById('portal-status-pill').addEventListener('click', () => refreshPortalStatus(false));
@@ -872,15 +934,18 @@
       }
     });
 
-    document.getElementById('btn-open-import').addEventListener('click', () => {
-      openModal('modal-import');
-      updateImportSelectedCount();
+    ['btn-open-import', 'btn-empty-import'].forEach((id) => {
+      document.getElementById(id).addEventListener('click', () => {
+        openModal('modal-import');
+        updateImportSelectedCount();
+      });
     });
 
     document.getElementById('btn-exit-preview').addEventListener('click', () => {
       appState.previewRank = null;
       renderTimetable();
       renderArrangements();
+      document.getElementById('timetable-grid').parentElement.focus();
     });
 
     document.getElementById('btn-load-demo').addEventListener('click', async () => {
@@ -912,6 +977,7 @@
         appState.previewRank = appState.previewRank === r ? null : r;
         renderTimetable();
         renderArrangements();
+        document.querySelector(`.btn-arr-preview[data-rank="${r}"]`).focus();
         return;
       }
       const ap = e.target.closest('.btn-arr-apply');
@@ -958,10 +1024,7 @@
     // Import modal sub-tabs
     document.querySelectorAll('#modal-import .mtab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        document.querySelectorAll('#modal-import .mtab-btn').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        document.querySelectorAll('#modal-import .mtab-pane').forEach((p) => p.classList.remove('active'));
-        document.getElementById(`mtab-${btn.dataset.mtab}`).classList.add('active');
+        document.querySelectorAll('#modal-import .mtab-btn').forEach((tab) => setTabSelection(tab, tab === btn));
         updateImportSelectedCount();
       });
     });
@@ -985,6 +1048,8 @@
         appState.liveCandidates = res.candidates || [];
         statusEl.textContent = `找到 ${appState.liveCandidates.length} 个教学班（勾选后点右下角导入）。`;
         renderImportCandidates('imp-live-results', appState.liveCandidates, 'live');
+      } catch (err) {
+        statusEl.textContent = `查询失败。${err.message}`;
       } finally {
         btn.disabled = false;
       }
@@ -1007,6 +1072,8 @@
         appState.scanCandidates = res.candidates || [];
         statusEl.textContent = `扫描到 ${appState.scanCandidates.length} 个教学班。`;
         renderImportCandidates('imp-scan-results', appState.scanCandidates, 'scan');
+      } catch (err) {
+        statusEl.textContent = `扫描失败。${err.message}`;
       } finally {
         btn.disabled = false;
       }

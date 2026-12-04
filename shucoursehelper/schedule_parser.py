@@ -31,11 +31,12 @@ WEEKDAY_MAP = {
 #   星期五第5节{1-16周}
 _SEGMENT_RE = re.compile(
     r"(?:星期|周)\s*([一二三四五六日天1-7])\s*第?\s*(\d{1,2})(?:\s*[-~—至]\s*(\d{1,2}))?\s*节?"
-    r"(?:\s*[{\[(（]([^}\])）]+)[}\])）])?"
+    r"(?:\s*(\{[^{}]+\}|\[[^\[\]]+\]"
+    r"|\((?:[^()]|\([^()]*\))+\)|（(?:[^（）]|（[^（）]*）)+）))?"
 )
 
 _WEEK_PART_RE = re.compile(
-    r"(\d{1,2})(?:\s*[-~—至]\s*(\d{1,2}))?\s*周?\s*(?:\(?\s*(单|双)\s*\)?)?"
+    r"(\d{1,2})(?:\s*[-~—至]\s*(\d{1,2}))?\s*周?\s*(?:[(（]?\s*(单|双)\s*[)）]?)?"
 )
 
 
@@ -77,8 +78,6 @@ def parse_schedule(schedule_text: str | None) -> list[TimeSlot]:
         schedule_text.replace("<br/>", "\n")
         .replace("<br>", "\n")
         .replace("<BR>", "\n")
-        .replace("；", "\n")
-        .replace(";", "\n")
     )
 
     slots: list[TimeSlot] = []
@@ -90,7 +89,8 @@ def parse_schedule(schedule_text: str | None) -> list[TimeSlot]:
         end_p = int(match.group(3)) if match.group(3) else start_p
         if start_p > end_p:
             start_p, end_p = end_p, start_p
-        week_label = (match.group(4) or "1-16周").strip()
+        week_group = match.group(4)
+        week_label = week_group[1:-1].strip() if week_group else "1-16周"
         weeks = parse_weeks(week_label)
         slots.append(
             TimeSlot(

@@ -27,6 +27,27 @@ def test_parse_odd_even_and_split_weeks():
     assert slots_conflict(second_half, overlapping)
 
 
+def test_parse_multiple_ranges_with_nested_parity_markers():
+    week_label = "1-4周(单),6-10周（双）"
+    for opening, closing in ("{}", "[]", "()", "（）"):
+        text = f"星期二第3-4节{opening}{week_label}{closing}"
+        slots = parse_schedule(text)
+        assert len(slots) == 1
+        assert slots[0].week_label == week_label
+        assert slots[0].raw == text
+        assert slots[0].weeks == (1, 3, 6, 8, 10)
+        assert slots_conflict(slots, parse_schedule("星期二第3节{8周}"))
+        assert not slots_conflict(slots, parse_schedule("星期二第3节{7周}"))
+
+
+def test_semicolons_split_week_ranges_and_schedule_segments():
+    slots = parse_schedule("星期二第3-4节{1-2周；6周;9周}；星期五第1节{2周}")
+    assert [(slot.day, slot.weeks) for slot in slots] == [
+        (2, (1, 2, 6, 9)),
+        (5, (2,)),
+    ]
+
+
 def test_same_course_code_counts_as_conflict():
     c1 = CourseClass(
         jxb_id="J1",

@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from shucoursehelper.api import HelperAPI
 from shucoursehelper.models import Breakdown, CourseClass
 from shucoursehelper.storage import CourseStorage
@@ -53,7 +55,8 @@ def test_storage_and_round2_mode(tmp_path: Path):
     assert len(r2["courses"]) == 6
 
 
-def test_one_click_apply_diff_and_retry(tmp_path: Path):
+def test_one_click_apply_diff_and_retry(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("shucoursehelper.api.time.sleep", lambda _: None)
     storage = CourseStorage(tmp_path / "apply.sqlite3")
     c_keep = CourseClass(
         jxb_id="J_KEEP",
@@ -110,7 +113,9 @@ def test_one_click_apply_diff_and_retry(tmp_path: Path):
     assert plan["has_preset_drop"] is True
     assert [e["jxb_id"] for e in plan["to_enroll"]] == ["J_K1_NEW", "J_K2"]
 
-    exec_res = api.execute_apply_arrangement(target_ids, delay_ms=600)
+    # A validation error on a different preview does not discard this confirmation.
+    assert api.preview_apply_arrangement(["missing"])["ok"] is False
+    exec_res = api.execute_apply_arrangement(target_ids, delay_ms=600, preview_token=preview["preview_token"])
     assert exec_res["ok"] is True
     assert exec_res["kept_total"] == 1
     assert exec_res["drop_total"] == 2
@@ -121,3 +126,55 @@ def test_one_click_apply_diff_and_retry(tmp_path: Path):
     assert fake.drop_attempts == 3
     # Verify fresh do_jxb_id was resolved before enrolling
     assert fake.enrolled[0]["do_jxb_id"] == "FRESH_J_K1_NEW"
+    replay = api.execute_apply_arrangement(target_ids, preview_token=preview["preview_token"])
+    assert replay["preview_required"] is True
+    assert fake.drop_attempts == 3
+    assert len(fake.enrolled) == 2
+
+
+def test_one_click_apply_rejects_offline_manual_class(tmp_path: Path):
+    storage = CourseStorage(tmp_path / "manual.sqlite3")
+    api = HelperAPI(storage=storage)
+    fake = _FakeBridge([{"jxb_id": "J_OLD", "do_jxb_id": "J_OLD", "kch_id": "K1"}])
+    api.bridge = fake
+
+    imported = api.import_courses([{"kch_id": "K1", "kcmc": "手动课程", "source": "manual"}])
+    target_ids = imported["state"]["arrangements"][0]["jxb_ids"]
+    assert target_ids[0].startswith("MANUAL_")
+    preview = api.preview_apply_arrangement(target_ids)
+    assert preview["ok"] is False
+    assert "手动录入" in preview["error"]
+
+    result = api.execute_apply_arrangement(target_ids)
+    assert result["ok"] is False
+    assert fake.drop_attempts == 0
+    assert not fake.enrolled
+
+
+@pytest.mark.parametrize("change", ["added_drop", "preset_status", "manual_target"])
+def test_one_click_apply_requires_a_fresh_confirmation(tmp_path: Path, change: str, monkeypatch):
+    monkeypatch.setattr("shucoursehelper.api.time.sleep", lambda _: None)
+    storage = CourseStorage(tmp_path / "stale.sqlite3")
+    target = CourseClass(jxb_id="J_NEW", kch_id="K1", kcmc="新课", jxbmc="新课-01", source="live_search")
+    storage.upsert_course(target)
+    old_class = {"jxb_id": "J_OLD", "do_jxb_id": "J_OLD", "kch_id": "K1", "is_preset": False}
+    fake = _FakeBridge([old_class] if change == "preset_status" else [])
+    api = HelperAPI(storage=storage)
+    api.bridge = fake
+
+    preview = api.preview_apply_arrangement([target.jxb_id])
+    assert preview["ok"] is True
+    assert preview["plan"]["has_preset_drop"] is False
+    if change == "added_drop":
+        fake.selected.append({**old_class, "is_preset": True})
+    elif change == "preset_status":
+        old_class["is_preset"] = True
+    else:
+        target.source = "manual"
+        storage.upsert_course(target)
+
+    result = api.execute_apply_arrangement([target.jxb_id], preview_token=preview["preview_token"])
+    assert result["ok"] is False
+    assert result["preview_required"] is True
+    assert fake.drop_attempts == 0
+    assert not fake.enrolled

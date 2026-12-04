@@ -219,11 +219,14 @@ class HelperAPI:
         self.portal_window = portal_window
         self.bridge = ShuPortalBridge(portal_window) if portal_window is not None else None
         self._busy_lock = threading.Lock()
+        self._apply_preview: tuple[str, dict[str, list[tuple[str, str, bool]]]] | None = None
         self._portal_visible = False
 
     def attach_portal_window(self, portal_window: Any) -> None:
-        self.portal_window = portal_window
-        self.bridge = ShuPortalBridge(portal_window)
+        with self._busy_lock:
+            self.portal_window = portal_window
+            self.bridge = ShuPortalBridge(portal_window)
+            self._apply_preview = None
 
     # -------------------------
     # Mode & Settings
@@ -437,6 +440,32 @@ class HelperAPI:
     # -------------------------
     # High-Availability One-Click Arrangement Apply
     # -------------------------
+    def _get_apply_target_courses(self, jxb_ids: list[str]) -> list[CourseClass]:
+        target_ids = set(jxb_ids)
+        targets = [course for course in self.storage.list_courses() if course.jxb_id in target_ids]
+        if not targets or len(targets) != len(target_ids):
+            raise ValueError("未找到该排列对应的全部课程，请刷新排列建议")
+        if any(course.source == "demo" for course in targets):
+            raise ValueError("该排列包含离线示例课程，无法提交到真实教务系统")
+        if any(course.source == "manual" or course.jxb_id.startswith("MANUAL_") for course in targets):
+            raise ValueError("该排列包含手动录入或缺少教务教学班标识的课程，无法提交到真实教务系统")
+        return targets
+
+    @staticmethod
+    def _apply_plan_signature(plan: dict[str, Any]) -> dict[str, list[tuple[str, str, bool]]]:
+        signature = {}
+        for phase in ("keep", "to_drop", "to_enroll"):
+            courses = [
+                (
+                    str(course.get("jxb_id") or course.get("do_jxb_id") or ""),
+                    str(course.get("kch_id") or ""),
+                    phase == "to_drop" and bool(course.get("is_preset")),
+                )
+                for course in plan[phase]
+            ]
+            signature[phase] = courses if phase == "to_enroll" else sorted(courses)
+        return signature
+
     def _build_apply_plan(self, target_courses: list[CourseClass], live_selected: list[dict[str, Any]]) -> dict[str, Any]:
         target_by_jxb = {c.jxb_id: c for c in target_courses}
         target_kch_set = {c.kch_id for c in target_courses if c.kch_id}
@@ -495,23 +524,27 @@ class HelperAPI:
     def preview_apply_arrangement(self, jxb_ids: list[str]) -> dict[str, Any]:
         if not self.bridge:
             return {"ok": False, "error": "教务窗口未就绪"}
-        target_courses = [c for c in self.storage.list_courses() if c.jxb_id in set(jxb_ids)]
-        if not target_courses:
-            return {"ok": False, "error": "未找到该排列对应的课程"}
-        if any(c.source == "demo" for c in target_courses):
-            return {"ok": False, "error": "该排列包含离线示例课程，无法提交到真实教务系统"}
+        if not self._busy_lock.acquire(blocking=False):
+            return {"ok": False, "error": "已有选退课任务正在执行，请等待完成"}
 
         try:
+            target_courses = self._get_apply_target_courses(jxb_ids)
             live_selected = self.bridge.fetch_selected_courses()
             plan = self._build_apply_plan(target_courses, live_selected)
-            return {"ok": True, "plan": plan}
+            preview_token = uuid.uuid4().hex
+            self._apply_preview = (preview_token, self._apply_plan_signature(plan))
+            return {"ok": True, "plan": plan, "preview_token": preview_token}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+        finally:
+            self._busy_lock.release()
 
-    def execute_apply_arrangement(self, jxb_ids: list[str], delay_ms: int = 1000) -> dict[str, Any]:
+    def execute_apply_arrangement(
+        self, jxb_ids: list[str], delay_ms: int = 1000, preview_token: str = ""
+    ) -> dict[str, Any]:
         """
         High-availability serial execution of an arrangement:
-        1. Re-fetch live selected courses and compute fresh drop/enroll diff.
+        1. Re-fetch live selected courses and verify the confirmed drop/enroll diff.
         2. Drop conflicting (same kch_id or overlapping time) courses serially with retry on transient failures.
         3. Wait briefly, refresh do_jxb_id for each target class, then enroll serially in priority order.
         """
@@ -521,14 +554,19 @@ class HelperAPI:
             return {"ok": False, "error": "已有选退课任务正在执行，请等待完成"}
 
         try:
-            target_courses = [c for c in self.storage.list_courses() if c.jxb_id in set(jxb_ids)]
-            if not target_courses:
-                return {"ok": False, "error": "未找到该排列对应的课程"}
-            if any(c.source == "demo" for c in target_courses):
-                return {"ok": False, "error": "包含示例课程，禁止提交到真实教务"}
+            preview = self._apply_preview
+            if not preview or preview[0] != preview_token:
+                return {"ok": False, "preview_required": True, "error": "执行计划已失效，请重新预览并确认"}
+            self._apply_preview = None
+            try:
+                target_courses = self._get_apply_target_courses(jxb_ids)
+            except ValueError as exc:
+                return {"ok": False, "preview_required": True, "error": str(exc)}
 
             live_selected = self.bridge.fetch_selected_courses()
             plan = self._build_apply_plan(target_courses, live_selected)
+            if self._apply_plan_signature(plan) != preview[1]:
+                return {"ok": False, "preview_required": True, "error": "教务课表或目标排列已变化，请重新预览并确认"}
             delay_s = max(0.6, min(4.0, (delay_ms or 1000) / 1000.0))
 
             logs: list[dict[str, Any]] = []

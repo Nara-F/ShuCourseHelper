@@ -57,6 +57,28 @@ def test_storage_and_round2_mode(tmp_path: Path):
     assert len(r2["courses"]) == 6
 
 
+def test_arrangement_strategy_persists_and_survives_round2(tmp_path: Path):
+    db = tmp_path / "strategy.sqlite3"
+    api = HelperAPI(storage=CourseStorage(db))
+    assert api.load_demo_data()["state"]["arrangement_strategy"] == "balanced"
+
+    state = api.set_arrangement_strategy("stable_courses")
+    assert state["stable_probability_percent"] == 80
+    assert state["arrangements"] == sorted(
+        state["arrangements"],
+        key=lambda arr: (arr["stable_count"], arr["expected_courses"]),
+        reverse=True,
+    )
+    with pytest.raises(ValueError, match="未知的排列策略"):
+        api.set_arrangement_strategy("unknown")
+
+    reopened = HelperAPI(storage=CourseStorage(db))
+    round2 = reopened.set_mode("round2")
+    assert round2["arrangement_strategy"] == "stable_courses"
+    assert round2["arrangements"] == []
+    assert reopened.set_mode("round1")["arrangements"] == state["arrangements"]
+
+
 def test_manual_preset_persists_per_class_and_updates_recommendations(tmp_path: Path):
     db = tmp_path / "preset.sqlite3"
     api = HelperAPI(storage=CourseStorage(db))
@@ -102,8 +124,39 @@ def test_manual_preset_column_migrates_existing_rows(tmp_path: Path):
     CourseStorage(db)
     CourseStorage(db)
     with sqlite3.connect(db) as conn:
-        row = conn.execute("SELECT jxb_id, manual_preset FROM courses").fetchone()
-    assert row == ("LEGACY", 0)
+        row = conn.execute("SELECT jxb_id, manual_preset, manual_senior FROM courses").fetchone()
+    assert row == ("LEGACY", 0, 0)
+
+
+def test_senior_tier_persists_across_reimports_and_reranks_arrangements(tmp_path: Path):
+    db = tmp_path / "senior.sqlite3"
+    api = HelperAPI(storage=CourseStorage(db))
+    senior_candidate = {
+        "jxb_id": "A", "kch_id": "K1", "capacity": 70,
+        "breakdown": {"preset_count": 30, "senior_count": 80, "plan_count": 100},
+    }
+    alternative = {"jxb_id": "B", "kch_id": "K1", "capacity": 40, "breakdown": {"plan_count": 100}}
+    initial = api.import_courses([senior_candidate, alternative])["state"]
+    assert initial["arrangements"][0]["jxb_ids"] == ["B"]
+
+    senior = api.update_probability_tier("A", "senior")["state"]
+    assert senior["arrangements"][0]["jxb_ids"] == ["A"]
+    assert senior["arrangements"][0]["joint_probability"] == pytest.approx(0.5)
+    assert api.update_probability_tier("A", "unknown")["ok"] is False
+
+    reopened = HelperAPI(storage=CourseStorage(db))
+    refreshed = reopened.import_courses([senior_candidate])["state"]
+    assert refreshed["arrangements"][0]["courses"][0]["manual_senior"] is True
+    assert refreshed["arrangements"][0]["courses"][0]["probability"]["tier"] == "senior"
+
+    preset = reopened.update_probability_tier("A", "preset")["state"]["arrangements"][0]["courses"][0]
+    assert preset["manual_senior"] is False
+    assert preset["probability"]["p"] == 1
+    restored = reopened.update_probability_tier("A", "plan")["state"]
+    assert restored["arrangements"][0]["jxb_ids"] == ["B"]
+
+    manual = reopened.import_courses([{**senior_candidate, "manual_senior": True}])["state"]
+    assert manual["arrangements"][0]["courses"][0]["probability"]["p"] == pytest.approx(0.5)
 
 
 def test_embedded_portal_can_reopen_after_native_back(tmp_path: Path):

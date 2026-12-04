@@ -2,11 +2,15 @@
   'use strict';
 
   const DAYS = ['星期一', '星期二', '星期三', '星期四', '星期五', '星期六', '星期日'];
+  const PROBABILITY_TIER_LABELS = { plan: '培养方案', senior: '高年级', preset: '预制' };
+  const supportsPopover = 'popover' in HTMLElement.prototype;
 
   const appState = {
     mode: 'round1', // round1 | round2
     courses: [],
     arrangements: [],
+    arrangementStrategy: null,
+    stableProbabilityPercent: null,
     previewRank: null, // null = show all pre-imported courses
     activeTab: 'arrangements',
     liveCandidates: [],
@@ -16,6 +20,7 @@
     applyPreview: null,
     applying: false,
   };
+  let requestedArrangementStrategy = null;
 
   // -------------------------
   // Bridge Helper
@@ -37,8 +42,7 @@
   }
 
   function toast(msg, type = 'info') {
-    const dialog = document.querySelector('dialog[open]');
-    const box = dialog ? dialog.querySelector('.modal-toast') : document.getElementById('toast-box');
+    const box = document.querySelector('dialog[open] .modal-toast') || document.getElementById('toast-box');
     const el = document.createElement('div');
     el.className = `toast ${type}`;
     el.textContent = msg;
@@ -59,20 +63,39 @@
     return 'mini-p-low';
   }
 
-  function pText(prob, manualPreset = false) {
-    if (!prob || prob.p === null || prob.p === undefined) return '待采集';
-    return `${manualPreset ? '预制 ' : ''}${prob.p_percent.toFixed(0)}%`;
+  function pText(prob) {
+    const prefix = prob?.tier && prob.tier !== 'plan' ? `${PROBABILITY_TIER_LABELS[prob.tier]} ` : '';
+    return prefix + (prob?.p == null ? '待采集' : `${prob.p_percent.toFixed(0)}%`);
+  }
+
+  function probabilityTierOptions(prefix, selected = 'plan') {
+    return Object.entries(PROBABILITY_TIER_LABELS).map(([tier, label]) => `
+      <div>
+        <input type="radio" name="${prefix}-tier" id="${prefix}-tier-${tier}" value="${tier}" ${tier === selected ? 'checked' : ''} />
+        <label for="${prefix}-tier-${tier}">${label}${tier === 'preset' ? '（100%）' : ''}</label>
+      </div>`
+    ).join('');
   }
 
   // -------------------------
   // State Sync & Rendering
   // -------------------------
-  function applyAppState(st) {
+  function applyAppState(st, strategyChanged = false) {
     if (!st) return;
+    if (!strategyChanged && appState.arrangementStrategy
+        && st.arrangement_strategy !== appState.arrangementStrategy) {
+      // A course or mode update can return a snapshot built before a strategy change.
+      api().get_app_state().then((current) => {
+        if (current.arrangement_strategy === appState.arrangementStrategy) applyAppState(current);
+      }).catch((err) => toast(`无法刷新排列建议。${err.message}`, 'err'));
+      return;
+    }
     const preview = appState.arrangements.find((arr) => arr.rank === appState.previewRank);
     appState.mode = st.mode || 'round1';
     appState.courses = st.courses || [];
     appState.arrangements = st.arrangements || [];
+    appState.arrangementStrategy = st.arrangement_strategy;
+    appState.stableProbabilityPercent = st.stable_probability_percent;
 
     if (appState.mode === 'round2') {
       appState.previewRank = null;
@@ -147,7 +170,7 @@
   }
 
   // -------------------------
-  // Timetable Rendering with Overlap Column Packing
+  // Timetable Rendering
   // -------------------------
   function weeksOverlap(wA, wB) {
     if (!wA || !wA.length || !wB || !wB.length) return true;
@@ -155,69 +178,102 @@
     return wB.some((w) => setA.has(w));
   }
 
-  function layoutDayEvents(events) {
-    // Sort by start period asc, then longer span first
+  function groupDayEvents(events) {
     events.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
 
-    // Group into connected overlap clusters (period overlap on same weekday)
+    // Only join intersecting period ranges. Adjacent periods remain separate.
     const clusters = [];
-    let current = [];
-    let clusterMaxEnd = -1;
-
+    let current;
     for (const ev of events) {
-      if (current.length === 0 || ev.start <= clusterMaxEnd) {
-        current.push(ev);
-        clusterMaxEnd = Math.max(clusterMaxEnd, ev.end);
-      } else {
+      if (!current || ev.start > current.end) {
+        current = { start: ev.start, end: ev.end, events: [] };
         clusters.push(current);
-        current = [ev];
-        clusterMaxEnd = ev.end;
       }
+      for (const other of current.events) {
+        if (other.end < ev.start || other.course.jxb_id === ev.course.jxb_id) continue;
+        if (weeksOverlap(other.slot.weeks, ev.slot.weeks)) {
+          other.hasRealTimeConflict = ev.hasRealTimeConflict = true;
+        } else {
+          other.hasSplitWeekShare = ev.hasSplitWeekShare = true;
+        }
+      }
+      current.events.push(ev);
+      current.end = Math.max(current.end, ev.end);
     }
-    if (current.length) clusters.push(current);
+    return clusters;
+  }
 
-    // Within each cluster, pack into side-by-side columns greedily
-    for (const cluster of clusters) {
-      const colEnds = [];
-      for (const ev of cluster) {
-        let placedCol = -1;
-        for (let c = 0; c < colEnds.length; c++) {
-          if (ev.start > colEnds[c]) {
-            placedCol = c;
-            colEnds[c] = ev.end;
-            break;
-          }
-        }
-        if (placedCol === -1) {
-          placedCol = colEnds.length;
-          colEnds.push(ev.end);
-        }
-        ev.col = placedCol;
-      }
-      const totalCols = Math.max(1, colEnds.length);
-      for (const ev of cluster) {
-        ev.totalCols = totalCols;
-        // Detect real time overlap vs non-overlapping split weeks inside this cluster
-        ev.hasRealTimeConflict = false;
-        ev.hasSplitWeekShare = false;
-        for (const other of cluster) {
-          if (other.course.jxb_id === ev.course.jxb_id) continue;
-          const periodHit = !(ev.end < other.start || other.end < ev.start);
-          if (!periodHit) continue;
-          if (weeksOverlap(ev.slot.weeks, other.slot.weeks)) {
-            ev.hasRealTimeConflict = true;
-          } else {
-            ev.hasSplitWeekShare = true;
-          }
-        }
-      }
+  function periodLabel(start, end) {
+    return `第 ${start === end ? start : `${start}–${end}`} 节`;
+  }
+
+  function renderTimetableStack(cluster, day, kchCounts) {
+    const { start, end, events } = cluster;
+    const id = `tt-stack-${day}-${start}`;
+    const title = `${DAYS[day - 1]} · ${periodLabel(start, end)}`;
+    const byClass = new Map();
+    for (const event of events) {
+      const jxbId = event.course.jxb_id;
+      if (!byClass.has(jxbId)) byClass.set(jxbId, []);
+      byClass.get(jxbId).push(event);
     }
 
-    return events;
+    const count = `${byClass.size} 个教学班`;
+    const overlaps = events.some((ev) => ev.hasRealTimeConflict);
+    const splitWeeks = events.some((ev) => ev.hasSplitWeekShare);
+    const first = events[0].course;
+    const summary = first.kcmc || first.jxbmc;
+    const list = [...byClass.values()].map((entries) => {
+      const { course } = entries[0];
+      const { probability } = course;
+      const times = [...new Set(entries.map(({ start, end, slot }) =>
+        [periodLabel(start, end), slot.week_label].filter(Boolean).join(' · ')))];
+      return `
+        <li>
+          <button type="button" class="tt-stack-course" data-jxb="${esc(course.jxb_id)}">
+            <span class="tt-stack-course-title">${esc(course.jxbmc || course.kcmc)}</span>
+            <span class="mini-pill ${pBadgeClass(probability?.p)}">${pText(probability)}</span>
+            <span class="tt-stack-course-meta">${esc(course.teacher || '未知教师')} · ${esc(times.join(' / '))}</span>
+            <span class="tt-stack-course-tags">
+              <span class="desire-pill ${esc(course.desire)}">${desireLabel(course.desire)}</span>
+              ${entries.some((ev) => ev.hasRealTimeConflict) ? '<span class="mini-pill mini-conflict">重叠</span>' : ''}
+              ${entries.some((ev) => ev.hasSplitWeekShare) ? '<span class="mini-pill mini-split">错周</span>' : ''}
+              ${kchCounts.get(course.kch_id) > 1 ? '<span class="mini-pill mini-same">同课号</span>' : ''}
+            </span>
+          </button>
+        </li>`;
+    }).join('');
+
+    return `
+      <button type="button" id="${id}-trigger"
+              class="tt-card tt-stack${start === end ? ' is-short' : ''}${overlaps ? ' is-time-conflict' : ''}"
+              style="--start:${start - 1};--span:${end - start + 1};"
+              ${supportsPopover ? `popovertarget="${id}"` : ''} aria-controls="${id}" aria-haspopup="dialog"
+              aria-label="${title}，${count}${overlaps ? '，时间重叠' : ''}${splitWeeks ? '，含错周' : ''}">
+        <span class="tt-stack-heading">
+          ${count}<span class="tt-stack-icon" aria-hidden="true"></span>
+        </span>
+        <span class="tt-card-title tt-stack-summary">${esc(summary)}${byClass.size > 1 ? ' 等' : ''}</span>
+        <span class="tt-stack-caption">${overlaps ? '时间重叠' : splitWeeks ? '错周上课' : '查看上课安排'}</span>
+      </button>
+      <dialog id="${id}" class="tt-stack-panel" ${supportsPopover ? 'popover="auto"' : ''} aria-labelledby="${id}-title">
+        <div class="tt-stack-panel-heading">
+          <div>
+            <h3 id="${id}-title">${title}</h3>
+            <p>${count}</p>
+          </div>
+          <button type="button" class="icon-btn tt-stack-close" aria-label="关闭教学班列表"
+                  ${supportsPopover ? `popovertarget="${id}" popovertargetaction="hide"` : ''}>×</button>
+        </div>
+        <ul class="tt-stack-list">${list}</ul>
+      </dialog>`;
   }
 
   function renderTimetable() {
     const grid = document.getElementById('timetable-grid');
+    const active = document.activeElement;
+    const activePanel = active?.closest('.tt-stack-panel');
+    const activeStack = active?.closest('.tt-stack');
     const viewBadge = document.getElementById('view-indicator');
     const exitBtn = document.getElementById('btn-exit-preview');
 
@@ -255,8 +311,6 @@
           slot,
           start: slot.start_period,
           end: slot.end_period,
-          col: 0,
-          totalCols: 1,
           hasRealTimeConflict: false,
           hasSplitWeekShare: false,
         });
@@ -283,14 +337,16 @@
 
     // 7 Day columns
     for (let d = 1; d <= 7; d++) {
-      const laidOut = layoutDayEvents(dayEvents[d]);
+      const clusters = groupDayEvents(dayEvents[d]);
       html += `<div class="tt-day-col${d >= 6 ? ' is-weekend' : ''}">`;
-      for (const ev of laidOut) {
+      for (const cluster of clusters) {
+        if (cluster.events.length > 1) {
+          html += renderTimetableStack(cluster, d, kchCounts);
+          continue;
+        }
+        const [ev] = cluster.events;
         const c = ev.course;
         const periodSpan = ev.end - ev.start + 1;
-        const packed = ev.totalCols > 1;
-        const widthPct = 100 / ev.totalCols;
-        const leftPct = ev.col * widthPct;
         const isSameKch = c.kch_id && kchCounts.get(c.kch_id) > 1;
         const prob = c.probability;
 
@@ -298,22 +354,15 @@
           'tt-card',
           `desire-${esc(c.desire || 'normal')}`,
           periodSpan === 1 ? 'is-short' : '',
-          packed ? 'is-packed' : '',
-          ev.hasRealTimeConflict ? 'is-time-conflict' : '',
           isSameKch ? 'is-same-kch' : '',
         ]
           .filter(Boolean)
           .join(' ');
 
         const badges = [];
-        badges.push(`<span class="mini-pill ${pBadgeClass(prob?.p)}" title="选上概率">${pText(prob, c.manual_preset)}</span>`);
-        if (ev.hasRealTimeConflict) {
-          badges.push(`<span class="mini-pill mini-conflict" title="时间重叠">${packed ? '叠' : '重叠'}</span>`);
-        } else if (ev.hasSplitWeekShare) {
-          badges.push(`<span class="mini-pill mini-split" title="同节次，周次错开">${packed ? '错' : '错周'}</span>`);
-        }
+        badges.push(`<span class="mini-pill ${pBadgeClass(prob?.p)}" title="选上概率">${pText(prob)}</span>`);
         if (isSameKch) {
-          badges.push(`<span class="mini-pill mini-same" title="同课号候选">${packed ? '同' : '同课号'}</span>`);
+          badges.push('<span class="mini-pill mini-same" title="同课号候选">同课号</span>');
         }
 
         const suffixMatch = (c.jxbmc || '').match(/-\d+$/);
@@ -322,8 +371,8 @@
         html += `
           <button type="button" class="${cls}"
                data-jxb="${esc(c.jxb_id)}"
-               style="--start:${ev.start - 1};--span:${periodSpan};inset-inline-start:calc(${leftPct}% + 2px);inline-size:calc(${widthPct}% - 4px);"
-               aria-label="${esc(c.jxbmc)}，${esc(c.teacher || '未知教师')}，${esc(ev.slot.raw)}，${esc(desireLabel(c.desire))}${ev.hasRealTimeConflict ? '，时间重叠' : ''}${ev.hasSplitWeekShare ? '，有错周课程' : ''}${isSameKch ? '，同课号候选' : ''}${c.manual_preset ? '，已标记为预制' : ''}，选上概率${pText(prob)}"
+               style="--start:${ev.start - 1};--span:${periodSpan};"
+               aria-label="${esc(c.jxbmc)}，${esc(c.teacher || '未知教师')}，${esc(ev.slot.raw)}，${esc(desireLabel(c.desire))}${isSameKch ? '，同课号候选' : ''}，选上概率${pText(prob)}"
                title="${esc(c.jxbmc)} | ${esc(c.teacher)} | ${esc(ev.slot.raw)}">
             <span class="tt-card-title">${c.desire === 'must' ? '★ ' : ''}${esc(c.kcmc || c.jxbmc)}${esc(suffix)}</span>
             <span class="tt-card-meta">${esc(c.teacher || '未知教师')} · ${esc(ev.slot.week_label || '')}</span>
@@ -336,6 +385,8 @@
     }
 
     grid.innerHTML = html;
+    const stackId = activePanel ? `${activePanel.id}-trigger` : activeStack?.id;
+    if (stackId) (document.getElementById(stackId) || grid.parentElement).focus({ preventScroll: true });
   }
 
   // -------------------------
@@ -344,9 +395,48 @@
   function renderSidebar() {
     document.getElementById('badge-arr-count').textContent = String(appState.arrangements.length);
     document.getElementById('badge-pool-count').textContent = String(appState.courses.length);
+    renderArrangementStrategy();
     renderArrangements();
     renderPool();
     renderRound2();
+  }
+
+  function renderArrangementStrategy() {
+    const strategy = requestedArrangementStrategy ?? appState.arrangementStrategy ?? 'balanced';
+    const hints = {
+      balanced: '先比较「特别想要」的门数，再比较总门数、一般课程数和联合概率。',
+      joint_probability: '优先推荐估算全部选上概率最高的方案。',
+      stable_courses: `先比较单门估算概率 ≥ ${appState.stableProbabilityPercent}% 的门数，同分时比较预计选中门数。`,
+    };
+    document.querySelectorAll('#arrangement-strategy input').forEach((input) => {
+      input.checked = input.value === strategy;
+    });
+    document.getElementById('arrangement-strategy-hint').textContent = hints[strategy];
+  }
+
+  async function changeArrangementStrategy(strategy) {
+    const alreadyChanging = requestedArrangementStrategy !== null;
+    requestedArrangementStrategy = strategy;
+    renderArrangementStrategy();
+    if (alreadyChanging) return;
+
+    const list = document.getElementById('arrangements-list');
+    list.inert = true;
+    list.setAttribute('aria-busy', 'true');
+    try {
+      while (requestedArrangementStrategy !== appState.arrangementStrategy) {
+        const st = await api().set_arrangement_strategy(requestedArrangementStrategy);
+        applyAppState(st, true);
+      }
+      toast('已更新排列建议', 'ok');
+    } catch (err) {
+      toast(`无法切换推荐策略。${err.message}`, 'err');
+    } finally {
+      requestedArrangementStrategy = null;
+      list.inert = false;
+      list.removeAttribute('aria-busy');
+      renderArrangementStrategy();
+    }
   }
 
   function renderArrangements() {
@@ -364,10 +454,15 @@
       return;
     }
 
+    const stableStrategy = appState.arrangementStrategy === 'stable_courses';
     box.innerHTML = appState.arrangements
       .map((arr) => {
         const isPreview = appState.previewRank === arr.rank;
         const pCls = arr.joint_probability >= 0.6 ? 'good' : arr.joint_probability >= 0.25 ? 'mid' : 'low';
+        const jointMetric = `<span class="metric-tag ${pCls}" title="所有课程联合选上概率 Π(p)">联合概率 ${arr.joint_percent.toFixed(1)}%</span>`;
+        const headlineMetric = stableStrategy
+          ? `<span class="metric-tag good">≥ ${appState.stableProbabilityPercent}% · ${arr.stable_count} 门</span>`
+          : jointMetric;
         const rowsHtml = arr.courses
           .map((c) => {
             const pr = c.probability;
@@ -376,7 +471,7 @@
                 <span class="desire-pill ${esc(c.desire)}">${esc(desireLabel(c.desire))}</span>
                 <span class="arr-course-name" title="${esc(c.jxbmc)} (${esc(c.teacher)})">${esc(c.jxbmc)}</span>
                 <span class="muted">${esc(c.teacher)}</span>
-                <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr, c.manual_preset)}</span>
+                <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>
               </div>
             `;
           })
@@ -389,13 +484,15 @@
                 <span class="rank-num">#${arr.rank}</span>
                 <span>共 ${arr.total_count} 门 · ${arr.total_credits} 学分</span>
               </div>
-              <span class="metric-tag ${pCls}" title="所有课程联合选上概率 Π(p)">联合概率 ${arr.joint_percent.toFixed(1)}%</span>
+              ${headlineMetric}
             </div>
             <div class="arr-metrics">
               <span class="metric-tag">★特别想要 ${arr.must_count}</span>
               <span class="metric-tag">一般 ${arr.normal_count}</span>
               ${arr.optional_count ? `<span class="metric-tag">可丢弃 ${arr.optional_count}</span>` : ''}
-              <span class="metric-tag" title="排列内课程平均概率">均概率 ${arr.avg_percent.toFixed(1)}%</span>
+              ${stableStrategy
+                ? `${jointMetric}<span class="metric-tag" title="方案内各门课估算概率之和">预计选中 ${arr.expected_courses.toFixed(2)} 门</span>`
+                : `<span class="metric-tag" title="排列内课程平均概率">均概率 ${arr.avg_percent.toFixed(1)}%</span>`}
               ${arr.has_unfetched ? `<span class="metric-tag mid">含未采集明细</span>` : ''}
             </div>
             <div class="arr-courses">${rowsHtml}</div>
@@ -451,7 +548,7 @@
                 <div class="pool-title">${esc(c.jxbmc)}</div>
                 <div class="muted">${esc(c.kch_id)} · ${c.credits} 学分 · ${esc(c.teacher)} ${esc(c.teacher_title)} · ${esc(c.campus)}</div>
               </div>
-              <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr, c.manual_preset)}</span>
+              <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>
             </div>
             <div class="pool-meta">
               <div>${esc((c.schedule_text || '未解析时间').replace(/\n/g, ' / '))}</div>
@@ -513,7 +610,7 @@
             <div class="pool-meta">
               <div>${esc((c.schedule_text || '').replace(/\n/g, ' / '))}</div>
               <div>人数：${cur} / ${c.capacity} ${c.breakdown ? '（实时统计）' : '（列表参考）'}</div>
-              ${c.manual_preset ? `<div><span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability, true)}</span></div>` : ''}
+              ${c.probability?.tier && c.probability.tier !== 'plan' ? `<div><span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability)}</span></div>` : ''}
             </div>
           </div>
         `;
@@ -528,17 +625,17 @@
     const pr = c.probability;
     const badge = document.getElementById('detail-probability');
     badge.className = `mini-pill ${pBadgeClass(pr?.p)}`;
-    badge.textContent = pText(pr, c.manual_preset);
+    badge.textContent = pText(pr);
     document.getElementById('detail-formula').textContent = pr?.formula_text || '';
     document.getElementById('detail-probability-note').textContent = pr?.note || '';
   }
 
-  function openCourseDetail(trigger) {
+  function openCourseDetail(trigger, returnFocus = trigger) {
     const jxbId = trigger.dataset.jxb;
     const c = appState.courses.find((x) => x.jxb_id === jxbId);
     if (!c) return;
     appState.detailJxbId = jxbId;
-    appState.detailTrigger = trigger;
+    appState.detailTrigger = returnFocus;
 
     const bd = c.breakdown;
     document.getElementById('detail-title').textContent = `${c.jxbmc} (${c.kch_id})`;
@@ -550,7 +647,7 @@
           <div class="tier-item ${bd.my_tier.includes('高年级') ? 'mine' : ''}"><span>高年级已选人数</span><b>${bd.senior_count}</b></div>
           <div class="tier-item ${bd.my_tier.includes('其他') ? 'mine' : ''}"><span>其他已选人数</span><b>${bd.other_count}</b></div>
         </div>
-        <div class="muted" style="margin-top:6px">实时总计：<b>${bd.total_real}</b> / 总名额 <b>${c.capacity}</b> ${bd.my_tier ? `· 本人档位 ★${esc(bd.my_tier)}` : ''}</div>`
+        <div class="muted" style="margin-top:6px">已选总计：<b>${bd.total_real}</b> / 总名额 <b>${c.capacity}</b> ${bd.my_tier ? `· 明细档位 ★${esc(bd.my_tier)}` : ''}</div>`
       : `<div class="muted">尚未采集该教学班的人数明细，请点击顶部“↻ 刷新明细”。</div>`;
 
     const conflictHtml = (c.conflicts || []).length
@@ -587,9 +684,10 @@
           <b>实时人数明细与选上概率</b>
           <span id="detail-probability" class="mini-pill" style="font-size:12px;padding:2px 8px"></span>
         </div>
-        <label class="checkbox-inline detail-preset" for="detail-manual-preset">
-          <input id="detail-manual-preset" type="checkbox" ${c.manual_preset ? 'checked' : ''} /> 标记为预制（本地估算 100%）
-        </label>
+        <fieldset id="detail-tier-picker" class="strategy-picker detail-tier-picker">
+          <legend>概率估算档位</legend>
+          <div class="strategy-options">${probabilityTierOptions('detail', c.probability?.tier)}</div>
+        </fieldset>
         <div id="detail-formula" class="muted" style="margin-top:4px;font-family:monospace"></div>
         <div id="detail-probability-note" class="muted"></div>
         ${tiersHtml}
@@ -602,28 +700,29 @@
     `;
     renderDetailProbability(c);
 
-    const presetInput = document.getElementById('detail-manual-preset');
-    presetInput.addEventListener('click', (ev) => {
-      if (presetInput.getAttribute('aria-disabled') === 'true') ev.preventDefault();
-    });
-    presetInput.addEventListener('change', async () => {
-      const marked = presetInput.checked;
-      presetInput.setAttribute('aria-disabled', 'true');
+    const tierPicker = document.getElementById('detail-tier-picker');
+    let savedTier = c.probability?.tier ?? 'plan';
+    let savingTier = false;
+    tierPicker.addEventListener('change', async () => {
+      if (savingTier) return;
+      savingTier = true;
       try {
-        const res = await api().update_manual_preset(jxbId, marked);
-        if (!res.ok) throw new Error(res.error || '未能保存预制标记');
-        applyAppState(res.state);
-        const updated = appState.courses.find((x) => x.jxb_id === jxbId);
-        if (presetInput.isConnected && updated) {
-          presetInput.checked = Boolean(updated.manual_preset);
-          renderDetailProbability(updated);
+        let selected = tierPicker.querySelector('input:checked').value;
+        while (selected !== savedTier) {
+          const res = await api().update_probability_tier(jxbId, selected);
+          if (!res.ok) throw new Error(res.error || '未能保存概率估算档位');
+          savedTier = selected;
+          applyAppState(res.state);
+          const updated = res.state.courses.find((x) => x.jxb_id === jxbId);
+          if (tierPicker.isConnected && updated) renderDetailProbability(updated);
+          selected = tierPicker.querySelector('input:checked').value;
         }
-        toast(marked ? '已标记为预制，估算概率为 100%' : '已取消预制标记', 'ok');
+        toast(`概率估算档位已设为${PROBABILITY_TIER_LABELS[savedTier]}`, 'ok');
       } catch (err) {
-        presetInput.checked = !marked;
-        toast(`更新预制标记失败。${err.message}`, 'err');
+        tierPicker.querySelector(`input[value="${savedTier}"]`).checked = true;
+        toast(`更新概率估算档位失败。${err.message}`, 'err');
       } finally {
-        presetInput.removeAttribute('aria-disabled');
+        savingTier = false;
       }
     });
 
@@ -648,9 +747,9 @@
   }
 
   function importProbabilityMarkup(course, saved) {
-    const preset = saved?.manual_preset;
-    const probability = preset ? saved.probability : course.probability;
-    return `<span class="mini-pill ${pBadgeClass(probability?.p)}">${pText(probability, preset)}</span>`;
+    const storedOverride = saved?.probability?.tier && saved.probability.tier !== 'plan';
+    const probability = storedOverride ? saved.probability : course.probability;
+    return `<span class="mini-pill ${pBadgeClass(probability?.p)}">${pText(probability)}</span>`;
   }
 
   function renderImportCandidates(containerId, list, checkPrefix, { preserveSelection = false, appendFrom = 0 } = {}) {
@@ -957,7 +1056,7 @@
                 `<div class="diff-item enroll">
                   <span class="desire-pill ${esc(e.desire)}">${esc(desireLabel(e.desire))}</span>
                   <b>${esc(e.jxbmc)}</b> (${esc(e.kch_id)}) · ${esc(e.teacher)}
-                  <span class="mini-pill ${pBadgeClass(e.probability?.p)}">${pText(e.probability, e.manual_preset)}</span>
+                  <span class="mini-pill ${pBadgeClass(e.probability?.p)}">${pText(e.probability)}</span>
                 </div>`
             )
             .join('')
@@ -1163,13 +1262,36 @@
       toast('已清空预导入课表', 'ok');
     });
 
-    // Timetable card click -> detail modal
-    document.getElementById('timetable-grid').addEventListener('click', (e) => {
-      const card = e.target.closest('.tt-card');
+    const timetable = document.getElementById('timetable-grid');
+    timetable.addEventListener('click', (e) => {
+      const panel = e.target.closest('.tt-stack-panel');
+      const course = e.target.closest('.tt-stack-course');
+      if (panel && course) {
+        const trigger = panel.previousElementSibling;
+        if (supportsPopover) panel.hidePopover();
+        else panel.close();
+        trigger.focus({ preventScroll: true });
+        openCourseDetail(course, trigger);
+        return;
+      }
+
+      if (!supportsPopover) {
+        if (panel && e.target.closest('.tt-stack-close')) panel.close();
+        const stack = e.target.closest('.tt-stack');
+        if (stack) {
+          stack.focus({ preventScroll: true });
+          document.getElementById(stack.getAttribute('aria-controls')).showModal();
+        }
+      }
+
+      const card = e.target.closest('.tt-card[data-jxb]');
       if (card) openCourseDetail(card);
     });
 
     // Arrangement actions
+    document.getElementById('arrangement-strategy').addEventListener('change', (e) => {
+      changeArrangementStrategy(e.target.value);
+    });
     document.getElementById('arrangements-list').addEventListener('click', (e) => {
       const pv = e.target.closest('.btn-arr-preview');
       if (pv) {
@@ -1219,6 +1341,10 @@
       appState.detailTrigger = null;
       const focused = document.activeElement;
       if (trigger.isConnected || (focused !== document.body && !detailDialog.contains(focused))) return;
+      if (trigger.matches('.tt-stack')) {
+        (document.getElementById(trigger.id) || timetable.parentElement).focus();
+        return;
+      }
       const selector = trigger.matches('.tt-card') ? '.tt-card' : '.btn-pool-detail';
       const replacement = [...document.querySelectorAll(selector)].find((button) => button.dataset.jxb === trigger.dataset.jxb);
       replacement?.focus();
@@ -1332,6 +1458,8 @@
     });
 
     // Manual add
+    const manualTierOptions = document.getElementById('man-tier-options');
+    manualTierOptions.innerHTML = probabilityTierOptions('man');
     document.getElementById('btn-manual-add').addEventListener('click', async () => {
       const kch_id = document.getElementById('man-kch').value.trim();
       const kcmc = document.getElementById('man-kcmc').value.trim();
@@ -1344,6 +1472,7 @@
       const preset = parseInt(document.getElementById('man-preset').value || '0', 10) || 0;
       const senior = parseInt(document.getElementById('man-senior').value || '0', 10) || 0;
       const plan = parseInt(document.getElementById('man-plan').value || '0', 10) || 0;
+      const tier = manualTierOptions.querySelector('input:checked').value;
 
       const item = {
         kch_id,
@@ -1356,13 +1485,14 @@
         capacity: cap,
         ref_enrolled: preset + senior + plan,
         desire: document.getElementById('man-desire').value,
+        manual_preset: tier === 'preset',
+        manual_senior: tier === 'senior',
         breakdown: {
           preset_count: preset,
           senior_count: senior,
           plan_count: plan,
           other_count: 0,
           total_real: preset + senior + plan,
-          my_tier: '培养方案已选人数',
           tiers: [
             { label: '预置已选人数', count: preset, is_mine: false },
             { label: '培养方案已选人数', count: plan, is_mine: true },
@@ -1373,12 +1503,9 @@
         },
         source: 'manual',
       };
-      const presetInput = document.getElementById('man-manual-preset');
-      if (presetInput.checked) item.manual_preset = true;
-
       const res = await api().import_courses([item]);
       applyAppState(res.state);
-      presetInput.checked = false;
+      document.getElementById('man-tier-plan').checked = true;
       closeModal('modal-import');
       toast(`已导入 ${item.jxbmc}`, 'ok');
     });

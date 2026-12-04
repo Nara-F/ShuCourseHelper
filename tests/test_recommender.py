@@ -2,7 +2,7 @@ import pytest
 
 from shucoursehelper import recommender
 from shucoursehelper.models import Breakdown, CourseClass, DesireLevel
-from shucoursehelper.recommender import generate_arrangements
+from shucoursehelper.recommender import ArrangementStrategy, generate_arrangements
 
 
 def _cls(
@@ -78,6 +78,57 @@ def test_maximality_guaranteed():
         assert len(ids) == 2
 
 
+@pytest.mark.parametrize(
+    ("strategy", "best_ids", "stable_count"),
+    [
+        (ArrangementStrategy.BALANCED, {"M"}, 0),
+        (ArrangementStrategy.JOINT_PROBABILITY, {"J"}, 1),
+        (ArrangementStrategy.STABLE_COURSES, {"S1", "S2"}, 2),
+    ],
+)
+def test_strategies_rank_before_limiting_results(strategy, best_ids, stable_count):
+    courses = [
+        _cls("M", "KM", "星期一第1-6节{1-16周}", desire="must", cap=60),
+        _cls("J", "KJ", "星期一第1-6节{1-16周}", cap=96),
+        _cls("S1", "KS1", "星期一第1-3节{1-16周}", cap=82),
+        _cls("S2", "KS2", "星期一第4-6节{1-16周}", cap=80),
+    ]
+
+    [best] = generate_arrangements(courses, max_results=1, strategy=strategy)
+
+    assert set(best.to_dict()["jxb_ids"]) == best_ids
+    assert best.stable_count == stable_count
+
+
+def test_stable_strategy_breaks_ties_by_expected_course_count():
+    courses = [
+        _cls("A1", "K1", "星期一第1-4节{1-16周}", cap=99),
+        _cls("A2", "K1", "星期一第1-2节{1-16周}", cap=80),
+        _cls("B", "K2", "星期一第3-4节{1-16周}", cap=79),
+    ]
+
+    best, other = generate_arrangements(courses, strategy=ArrangementStrategy.STABLE_COURSES)
+
+    assert best.to_dict()["jxb_ids"] == ["A2", "B"]
+    assert best.stable_count == other.stable_count == 1
+    assert best.expected_courses == pytest.approx(1.59)
+
+
+def test_joint_strategy_searches_past_arrangements_with_more_must_courses():
+    courses = [
+        _cls(f"A{i}", "KA", "星期一第1-2节{1-16周}", desire="must", cap=94)
+        for i in range(3)
+    ] + [
+        _cls(f"B{i}", "KB", "星期一第3-4节{1-16周}", desire="must", cap=94)
+        for i in range(3)
+    ]
+    courses.append(_cls("J", "KJ", "星期一第1-4节{1-16周}", cap=90))
+
+    [best] = generate_arrangements(courses, max_results=1, strategy=ArrangementStrategy.JOINT_PROBABILITY)
+
+    assert best.to_dict()["jxb_ids"] == ["J"]
+
+
 def test_native_search_preserves_ranking_and_node_budget_across_mask_words(monkeypatch):
     native = pytest.importorskip("shucoursehelper._recommender_native")
     courses = [_cls(f"J{i}", f"K{i}", "") for i in range(70)]
@@ -88,12 +139,13 @@ def test_native_search_preserves_ranking_and_node_budget_across_mask_words(monke
     courses[66].breakdown = None
     courses[68].desire = "must"
 
-    for budget in (0, 70, 120, 120_000):
-        monkeypatch.setattr(recommender, "_native_search", None)
-        python_results = generate_arrangements(courses, max_search_nodes=budget)
-        monkeypatch.setattr(recommender, "_native_search", native.search)
-        native_results = generate_arrangements(courses, max_search_nodes=budget)
-        assert native_results == python_results
+    for strategy in ArrangementStrategy:
+        for budget in (0, 70, 120, 120_000):
+            monkeypatch.setattr(recommender, "_native_search", None)
+            python_results = generate_arrangements(courses, max_search_nodes=budget, strategy=strategy)
+            monkeypatch.setattr(recommender, "_native_search", native.search)
+            native_results = generate_arrangements(courses, max_search_nodes=budget, strategy=strategy)
+            assert native_results == python_results
 
-    assert len(native_results) == 8
-    assert native_results[0].total_count == 67
+        assert len(native_results) == 8
+        assert native_results[0].total_count == 67

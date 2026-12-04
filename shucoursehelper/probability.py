@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .models import CourseClass
+from .models import CourseClass, ProbabilityTier
 
 
 @dataclass(frozen=True)
@@ -18,6 +18,7 @@ class ProbabilityResult:
     has_breakdown: bool
     formula_text: str
     note: str = ""
+    tier: ProbabilityTier = ProbabilityTier.PLAN
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -32,6 +33,7 @@ class ProbabilityResult:
             "has_breakdown": self.has_breakdown,
             "formula_text": self.formula_text,
             "note": self.note,
+            "tier": self.tier.value,
         }
 
 
@@ -42,18 +44,21 @@ def compute_course_probability(course: CourseClass) -> ProbabilityResult:
 
     Edge-case conventions:
     - Manually marked preset: p=1.0, regardless of breakdown availability or quota.
+    - Senior tier: compare total quota minus preset enrollments with senior enrollments.
+      If the available seats cover them, p=1.0. Otherwise use the ratio, bounded below by zero.
     - Breakdown missing: returns p=None (caller may treat as neutral fallback when ranking).
     - Numerator <= 0: p=0.0 (no remaining quota for 培养方案 students).
     - Numerator > 0 and 培养方案已选人数 == 0: p=1.0 (quota available and zero competition).
     - Otherwise: p = min(1.0, max(0.0, remaining / plan_count)).
     """
     total_quota = max(0, int(course.capacity or 0))
+    tier = course.probability_tier
     bd = course.breakdown
     p_raw = None
     if bd is None:
         senior = preset = plan = remaining = None
         p = None
-        formula_text = f"({total_quota} - ? - ?) / ?"
+        formula_text = f"({total_quota} - ?) / ?" if tier == ProbabilityTier.SENIOR else f"({total_quota} - ? - ?) / ?"
         note = "尚未获取人数明细，请先刷新人数明细"
     else:
         senior = max(0, int(bd.senior_count or 0))
@@ -62,7 +67,22 @@ def compute_course_probability(course: CourseClass) -> ProbabilityResult:
         remaining = total_quota - senior - preset
         formula = f"({total_quota} - {senior} - {preset}) / {plan}"
 
-        if remaining <= 0:
+        if tier == ProbabilityTier.SENIOR:
+            available = total_quota - preset
+            if available >= senior:
+                p = 1.0
+                formula_text = f"{total_quota} - {preset} = {available} ≥ {senior} → 100.0%"
+                note = "扣除预置已选人数后的剩余名额足以覆盖高年级已选人数"
+            elif senior > 0:
+                p_raw = available / senior
+                p = max(0.0, p_raw)
+                formula_text = f"({total_quota} - {preset}) / {senior} → {p * 100:.1f}%"
+                note = "总名额已被预置已选人数占满" if available <= 0 else ""
+            else:
+                p = 0.0
+                formula_text = f"{total_quota} - {preset} = {available} < 0 → 0.0%"
+                note = "预置已选人数已超过总名额"
+        elif remaining <= 0:
             p = 0.0
             p_raw = (remaining / plan) if plan > 0 else 0.0
             formula_text = f"{formula} = {remaining}/{plan} → 0.0%"
@@ -77,7 +97,7 @@ def compute_course_probability(course: CourseClass) -> ProbabilityResult:
             formula_text = f"{formula} = {p_raw:.2f} → {p * 100:.1f}%"
             note = "剩余名额充足（高于培养方案已选人数）" if p_raw >= 1.0 else ""
 
-    if course.manual_preset:
+    if tier == ProbabilityTier.PRESET:
         p = 1.0
         p_raw = None
         formula_text = "手动标记为预制 → 100.0%"
@@ -94,4 +114,5 @@ def compute_course_probability(course: CourseClass) -> ProbabilityResult:
         has_breakdown=bd is not None,
         formula_text=formula_text,
         note=note,
+        tier=tier,
     )

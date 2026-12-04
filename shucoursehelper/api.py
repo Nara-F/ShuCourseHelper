@@ -5,9 +5,9 @@ import time
 import uuid
 from typing import Any
 
-from .models import Breakdown, CourseClass, DesireLevel
+from .models import Breakdown, CourseClass, DesireLevel, ProbabilityTier
 from .probability import compute_course_probability
-from .recommender import generate_arrangements
+from .recommender import ArrangementStrategy, STABLE_COURSE_PROBABILITY, generate_arrangements
 from .schedule_parser import classes_conflict, parse_schedule, slots_conflict
 from .shu_bridge import ShuPortalBridge
 from .storage import CourseStorage
@@ -236,6 +236,14 @@ class HelperAPI:
     # Mode & Settings
     # -------------------------
     def get_app_state(self) -> dict[str, Any]:
+        saved = self.storage.get_setting("arrangement_strategy", ArrangementStrategy.BALANCED.value)
+        try:
+            strategy = ArrangementStrategy(saved)
+        except ValueError:
+            strategy = ArrangementStrategy.BALANCED
+        return self._build_app_state(strategy)
+
+    def _build_app_state(self, strategy: ArrangementStrategy) -> dict[str, Any]:
         mode = self.storage.get_setting("selection_mode", "round1")
         if mode not in ("round1", "round2"):
             mode = "round1"
@@ -243,9 +251,13 @@ class HelperAPI:
         enriched = self._enrich_courses(courses)
         arrangements = []
         if mode == "round1":
-            arrangements = [a.to_dict() for a in generate_arrangements(courses, max_results=50)]
+            arrangements = [
+                a.to_dict() for a in generate_arrangements(courses, max_results=50, strategy=strategy)
+            ]
         return {
             "mode": mode,
+            "arrangement_strategy": strategy.value,
+            "stable_probability_percent": round(STABLE_COURSE_PROBABILITY * 100),
             "portal_visible": self._portal_visible,
             "courses": enriched,
             "arrangements": arrangements,
@@ -255,6 +267,15 @@ class HelperAPI:
         clean_mode = "round2" if mode == "round2" else "round1"
         self.storage.set_setting("selection_mode", clean_mode)
         return self.get_app_state()
+
+    def set_arrangement_strategy(self, strategy: str) -> dict[str, Any]:
+        try:
+            choice = ArrangementStrategy(strategy)
+        except ValueError:
+            raise ValueError("未知的排列策略") from None
+        state = self._build_app_state(choice)
+        self.storage.set_setting("arrangement_strategy", choice.value)
+        return state
 
     # -------------------------
     # Embedded Portal Controls
@@ -517,6 +538,15 @@ class HelperAPI:
         if not isinstance(manual_preset, bool):
             return {"ok": False, "error": "预制状态无效"}
         if not self.storage.update_manual_preset(jxb_id, manual_preset):
+            return {"ok": False, "error": "未找到该教学班"}
+        return {"ok": True, "state": self.get_app_state()}
+
+    def update_probability_tier(self, jxb_id: str, tier: str) -> dict[str, Any]:
+        try:
+            choice = ProbabilityTier(tier)
+        except ValueError:
+            return {"ok": False, "error": "概率估算档位无效"}
+        if not self.storage.update_probability_tier(jxb_id, choice):
             return {"ok": False, "error": "未找到该教学班"}
         return {"ok": True, "state": self.get_app_state()}
 

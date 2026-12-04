@@ -35,6 +35,7 @@ def launch_app(db_path: Path | None = None, debug: bool = False) -> None:
     main_window.expose(
         api.get_app_state,
         api.set_mode,
+        api.set_arrangement_strategy,
         api.get_portal_status,
         api.show_portal_window,
         api.hide_portal_window,
@@ -48,6 +49,7 @@ def launch_app(db_path: Path | None = None, debug: bool = False) -> None:
         api.import_courses,
         api.update_desire,
         api.update_manual_preset,
+        api.update_probability_tier,
         api.delete_course,
         api.clear_courses,
         api.load_demo_data,

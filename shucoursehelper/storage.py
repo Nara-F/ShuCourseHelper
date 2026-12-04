@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .models import Breakdown, CourseClass, DesireLevel
+from .models import Breakdown, CourseClass, DesireLevel, ProbabilityTier
 
 
 def _now_iso() -> str:
@@ -59,7 +59,8 @@ class CourseStorage:
                     source TEXT NOT NULL DEFAULT 'manual',
                     created_at TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT '',
-                    manual_preset INTEGER NOT NULL DEFAULT 0
+                    manual_preset INTEGER NOT NULL DEFAULT 0,
+                    manual_senior INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS settings (
@@ -72,6 +73,8 @@ class CourseStorage:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(courses)")}
             if "manual_preset" not in columns:
                 conn.execute("ALTER TABLE courses ADD COLUMN manual_preset INTEGER NOT NULL DEFAULT 0")
+            if "manual_senior" not in columns:
+                conn.execute("ALTER TABLE courses ADD COLUMN manual_senior INTEGER NOT NULL DEFAULT 0")
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self._lock, self._connect() as conn:
@@ -115,13 +118,13 @@ class CourseStorage:
                     teacher, teacher_title, teacher_id, schedule_text,
                     location, campus, college, remark, teaching_mode,
                     capacity, ref_enrolled, kklxdm, xkkz_id, cxbj, xxkbj,
-                    desire, breakdown_json, source, created_at, updated_at, manual_preset
+                    desire, breakdown_json, source, created_at, updated_at, manual_preset, manual_senior
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(jxb_id) DO UPDATE SET
                     do_jxb_id = excluded.do_jxb_id,
@@ -148,7 +151,10 @@ class CourseStorage:
                     breakdown_json = excluded.breakdown_json,
                     source = excluded.source,
                     updated_at = excluded.updated_at,
-                    manual_preset = MAX(courses.manual_preset, excluded.manual_preset)
+                    manual_preset = CASE WHEN excluded.manual_senior THEN 0
+                                         ELSE MAX(courses.manual_preset, excluded.manual_preset) END,
+                    manual_senior = CASE WHEN excluded.manual_preset THEN 0
+                                         ELSE MAX(courses.manual_senior, excluded.manual_senior) END
                 """,
                 (
                     course.jxb_id,
@@ -178,6 +184,7 @@ class CourseStorage:
                     created_at,
                     updated_at,
                     int(course.manual_preset),
+                    int(course.probability_tier == ProbabilityTier.SENIOR),
                 ),
             )
 
@@ -223,8 +230,18 @@ class CourseStorage:
     def update_manual_preset(self, jxb_id: str, manual_preset: bool) -> bool:
         with self._lock, self._connect() as conn:
             cursor = conn.execute(
-                "UPDATE courses SET manual_preset = ?, updated_at = ? WHERE jxb_id = ?",
-                (int(manual_preset), _now_iso(), jxb_id),
+                """UPDATE courses SET manual_preset = ?,
+                   manual_senior = CASE WHEN ? THEN 0 ELSE manual_senior END,
+                   updated_at = ? WHERE jxb_id = ?""",
+                (int(manual_preset), int(manual_preset), _now_iso(), jxb_id),
+            )
+            return cursor.rowcount > 0
+
+    def update_probability_tier(self, jxb_id: str, tier: ProbabilityTier) -> bool:
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE courses SET manual_preset = ?, manual_senior = ?, updated_at = ? WHERE jxb_id = ?",
+                (int(tier == ProbabilityTier.PRESET), int(tier == ProbabilityTier.SENIOR), _now_iso(), jxb_id),
             )
             return cursor.rowcount > 0
 
@@ -273,4 +290,5 @@ class CourseStorage:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             manual_preset=bool(row["manual_preset"]),
+            manual_senior=bool(row["manual_senior"]),
         )

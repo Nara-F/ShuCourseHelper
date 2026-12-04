@@ -94,7 +94,9 @@
             <span class="scroll-hint">横向滚动查看完整课表</span>
             <details class="probability-help">
               <summary>选上概率怎么算？</summary>
-              <p>p =（总名额 − 高年级名额 − 预置已选名额）÷ 培养方案已选人数</p>
+              <p>培养方案：p =（总名额 − 高年级已选人数 − 预置已选人数）÷ 培养方案已选人数</p>
+              <p>高年级：总名额扣除预置已选人数后，若剩余名额不少于高年级已选人数，则为 100%；否则用剩余名额除以高年级已选人数，最低为 0%。</p>
+              <p>预制：按 100% 估算。</p>
             </details>
           </div>
         </section>
@@ -114,9 +116,24 @@
           </div>
 
           <div id="pane-arrangements" class="tab-pane active" role="tabpanel" aria-labelledby="tab-arrangements" tabindex="0">
-            <div class="pane-hint">
-              优先安排<strong>特别想要</strong>的课程，再比较课程数和选上概率。同课号或时间冲突的班级会分开排列。
-            </div>
+            <fieldset id="arrangement-strategy" class="strategy-picker" aria-describedby="arrangement-strategy-hint">
+              <legend>推荐策略</legend>
+              <div class="strategy-options">
+                <div>
+                  <input type="radio" id="strategy-balanced" name="arrangement_strategy" value="balanced" checked />
+                  <label for="strategy-balanced">综合排序</label>
+                </div>
+                <div>
+                  <input type="radio" id="strategy-joint" name="arrangement_strategy" value="joint_probability" />
+                  <label for="strategy-joint">全选概率最高</label>
+                </div>
+                <div>
+                  <input type="radio" id="strategy-stable" name="arrangement_strategy" value="stable_courses" />
+                  <label for="strategy-stable">稳选更多</label>
+                </div>
+              </div>
+              <p id="arrangement-strategy-hint" class="strategy-hint"></p>
+            </fieldset>
             <div id="arrangements-list" class="card-list"></div>
           </div>
 
@@ -266,8 +283,8 @@
             <textarea id="man-schedule" class="input" rows="2" placeholder="星期一第1-2节{1-16周}&#10;星期三第1-2节{1-8周}"></textarea>
           </label>
           <label>总名额（课容量）<input id="man-cap" class="input" type="number" value="100" /></label>
-          <label>预置已选名额<input id="man-preset" class="input" type="number" value="20" /></label>
-          <label>高年级名额<input id="man-senior" class="input" type="number" value="10" /></label>
+          <label>预置已选人数<input id="man-preset" class="input" type="number" value="20" /></label>
+          <label>高年级已选人数<input id="man-senior" class="input" type="number" value="10" /></label>
           <label>培养方案已选人数<input id="man-plan" class="input" type="number" value="50" /></label>
           <label class="span-2">想要程度
             <select id="man-desire" class="select">
@@ -276,9 +293,10 @@
               <option value="optional">可灵活丢弃</option>
             </select>
           </label>
-          <label class="checkbox-inline manual-preset span-2" for="man-manual-preset">
-            <input id="man-manual-preset" type="checkbox" /> 标记为预制（本地估算 100%）
-          </label>
+          <fieldset class="strategy-picker span-2">
+            <legend>概率估算档位</legend>
+            <div id="man-tier-options" class="strategy-options"></div>
+          </fieldset>
         </div>
         <div class="form-row manual-actions">
           <button id="btn-manual-add" class="btn btn-primary">确认导入到课表</button>

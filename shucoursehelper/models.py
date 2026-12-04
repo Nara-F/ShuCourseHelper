@@ -41,6 +41,12 @@ class DesireLevel(str, Enum):
         return mapping.get(str(value).strip().lower(), mapping.get(str(value).strip(), cls.NORMAL))
 
 
+class ProbabilityTier(str, Enum):
+    PLAN = "plan"
+    SENIOR = "senior"
+    PRESET = "preset"
+
+
 @dataclass(frozen=True)
 class TimeSlot:
     day: int                    # 1=星期一 .. 7=星期日
@@ -135,6 +141,15 @@ class CourseClass:
     created_at: str = ""
     updated_at: str = ""
     manual_preset: bool = False
+    manual_senior: bool = False
+
+    @property
+    def probability_tier(self) -> ProbabilityTier:
+        if self.manual_preset:
+            return ProbabilityTier.PRESET
+        if self.manual_senior:
+            return ProbabilityTier.SENIOR
+        return ProbabilityTier.PLAN
 
     def normalized_desire(self) -> DesireLevel:
         return DesireLevel.coerce(self.desire)
@@ -177,4 +192,5 @@ class CourseClass:
             created_at=str(data.get("created_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
             manual_preset=data.get("manual_preset") is True,
+            manual_senior=data.get("manual_senior") is True,
         )

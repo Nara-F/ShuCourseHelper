@@ -4,6 +4,7 @@ import heapq
 import math
 import sys
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 from .models import CourseClass, DesireLevel, TimeSlot
@@ -16,6 +17,13 @@ except ImportError:
     _native_search = None
 
 UNFETCHED_FALLBACK_P = 0.5
+STABLE_COURSE_PROBABILITY = 0.8
+
+
+class ArrangementStrategy(str, Enum):
+    BALANCED = "balanced"
+    JOINT_PROBABILITY = "joint_probability"
+    STABLE_COURSES = "stable_courses"
 
 
 @dataclass
@@ -40,6 +48,7 @@ class Arrangement:
     must_probability: float         # Product of MUST course probabilities
     avg_probability: float          # Mean probability across included courses
     expected_courses: float         # Sum of probabilities (expected enrolled count)
+    stable_count: int
     has_unfetched: bool
 
     def to_dict(self) -> dict[str, Any]:
@@ -59,6 +68,7 @@ class Arrangement:
             "avg_probability": round(self.avg_probability, 6),
             "avg_percent": round(self.avg_probability * 100.0, 1),
             "expected_courses": round(self.expected_courses, 2),
+            "stable_count": self.stable_count,
             "has_unfetched": self.has_unfetched,
             "courses": [
                 {
@@ -129,6 +139,8 @@ def generate_arrangements(
     courses: list[CourseClass],
     max_results: int = 50,
     max_search_nodes: int = 120_000,
+    *,
+    strategy: ArrangementStrategy = ArrangementStrategy.BALANCED,
 ) -> list[Arrangement]:
     """
     Generate maximal non-overlapping course arrangements.
@@ -138,12 +150,14 @@ def generate_arrangements(
     2. Courses whose parsed time slots intersect (same day, period, and week) are mutually exclusive.
     3. Every returned arrangement is maximal: no remaining course in the pool can be added
        without causing a same-course or time-overlap conflict ("尽可能多的不重叠课程").
-    4. Ranking priority:
+    4. Default ranking priority:
        (a) More '特别想要' (MUST) courses first
        (b) More total non-overlapping courses ("尽可能多的不重叠课程")
        (c) More '一般' (NORMAL) courses over '可灵活丢弃' (OPTIONAL)
        (d) Higher feasibility probability: joint probability Π(p_i), then MUST-subset probability,
            then average probability (tie-breaker when any single p_i == 0), then expected count.
+       Other strategies rank by joint probability, or by number of courses with p >= 0.8
+       followed by expected enrollment count, before applying the default tie-breakers.
     """
     if not courses:
         return []
@@ -158,6 +172,8 @@ def generate_arrangements(
     desire_ranks = [d.rank for d in desires]
     must_flags = [d == DesireLevel.MUST for d in desires]
     normal_flags = [d == DesireLevel.NORMAL for d in desires]
+    stable_flags = [p >= STABLE_COURSE_PROBABILITY for p in eff_p]
+    balanced = strategy == ArrangementStrategy.BALANCED
 
     # Group candidate teaching classes by course code (kch_id).
     # Courses without kch_id get a unique synthetic group per jxb_id.
@@ -166,16 +182,16 @@ def generate_arrangements(
         gid = c.kch_id.strip() if c.kch_id and c.kch_id.strip() else f"__single_{c.jxb_id}_{idx}"
         group_map.setdefault(gid, []).append(idx)
 
-    # Sort classes within each course group: higher desire first, then higher p first.
-    for idxs in group_map.values():
-        idxs.sort(key=lambda i: (desire_ranks[i], eff_p[i]), reverse=True)
+    # Explore promising branches first because the search has a node budget.
+    def search_priority(desire: int, probability: float) -> tuple[float, float]:
+        return (desire, probability) if balanced else (probability, desire)
 
-    # Order groups: MUST groups first, then NORMAL, then OPTIONAL; within tier, highest best-p first.
-    groups: list[list[int]] = sorted(
+    for idxs in group_map.values():
+        idxs.sort(key=lambda i: search_priority(desire_ranks[i], eff_p[i]), reverse=True)
+    groups = sorted(
         group_map.values(),
         key=lambda idxs: (
-            max(desire_ranks[i] for i in idxs),
-            max(eff_p[i] for i in idxs),
+            *search_priority(max(desire_ranks[i] for i in idxs), max(eff_p[i] for i in idxs)),
             -len(idxs),
         ),
         reverse=True,
@@ -191,15 +207,17 @@ def generate_arrangements(
                 conflict_mask[i] |= 1 << j
                 conflict_mask[j] |= 1 << i
 
+    # Only prune by MUST count when it's the primary ranking criterion.
+    search_must_flags = must_flags if balanced else [False] * n
     if _native_search is None:
-        selections = _search_python(groups, conflict_mask, must_flags, max_results, max_search_nodes)
+        selections = _search_python(groups, conflict_mask, search_must_flags, max_results, max_search_nodes)
     else:
         mask_bytes = (n + 7) // 8
         packed_conflicts = b"".join(mask.to_bytes(mask_bytes, "little") for mask in conflict_mask)
         selections = _native_search(
             groups,
             packed_conflicts,
-            bytes(must_flags),
+            bytes(search_must_flags),
             max(0, min(sys.maxsize, max_results)),
             max(0, min(sys.maxsize, max_search_nodes)),
         )
@@ -219,7 +237,7 @@ def generate_arrangements(
                 must_p *= p
             norm_c += normal_flags[idx]
         avg_p = sum_p / len(selected) if selected else 0.0
-        return (
+        balanced_score = (
             float(must_c),
             float(len(selected)),
             float(norm_c),
@@ -228,6 +246,12 @@ def generate_arrangements(
             round(avg_p, 9),
             round(sum_p, 9),
         )
+        if strategy == ArrangementStrategy.JOINT_PROBABILITY:
+            return (joint_p, *balanced_score)
+        if strategy == ArrangementStrategy.STABLE_COURSES:
+            stable_count = sum(stable_flags[idx] for idx in selected)
+            return (stable_count, round(sum_p, 9), *balanced_score)
+        return balanced_score
 
     # Share scoring and stable tie ordering across both search paths.
     if max_results >= 0:
@@ -271,6 +295,7 @@ def generate_arrangements(
                 must_probability=must_p,
                 avg_probability=avg_p,
                 expected_courses=sum_p,
+                stable_count=sum(stable_flags[i] for i in idxs_sorted),
                 has_unfetched=has_unfetched,
             )
         )

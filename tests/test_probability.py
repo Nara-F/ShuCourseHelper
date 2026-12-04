@@ -54,3 +54,25 @@ def test_missing_breakdown():
     res = compute_course_probability(c)
     assert res.has_breakdown is False
     assert res.p is None
+
+
+@pytest.mark.parametrize(
+    ("capacity", "preset", "senior", "expected"),
+    [(100, 20, 30, 1), (100, 20, 80, 1), (100, 20, 160, 0.5),
+     (20, 20, 1, 0), (20, 20, 0, 1), (10, 20, 0, 0), (10, 20, 5, 0)],
+)
+def test_manual_senior_uses_capacity_and_senior_enrollments(capacity, preset, senior, expected):
+    course = _make(capacity, senior=senior, preset=preset, plan=300)
+    course.breakdown.total_real = preset + senior + 300
+    course.manual_senior = True
+
+    result = compute_course_probability(course)
+
+    assert result.p == pytest.approx(expected)
+    assert result.to_dict()["tier"] == "senior"
+
+
+def test_manual_senior_waits_for_breakdown():
+    course = CourseClass(jxb_id="T2", kch_id="K2", kcmc="无明细课", jxbmc="无明细课-01", manual_senior=True)
+
+    assert compute_course_probability(course).p is None

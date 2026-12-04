@@ -33,7 +33,7 @@
 在 Ubuntu 24.04 上可通过 APT 安装对应架构的安装包，随后从应用菜单打开「上大选课助手」。以下以 amd64 为例。
 
 ```bash
-sudo apt install ./dist/shucoursehelper_1.0.1-1_amd64.deb
+sudo apt install ./dist/shucoursehelper_1.0.2-1_amd64.deb
 ```
 
 安装版将课表和教务资料保存到 `${XDG_DATA_HOME:-$HOME/.local/share}/shucoursehelper/`。用 `shucoursehelper --db /完整路径/shucoursehelper.sqlite3` 可以继续使用已有的数据库和同目录下的教务资料。

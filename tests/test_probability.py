@@ -76,3 +76,26 @@ def test_manual_senior_waits_for_breakdown():
     course = CourseClass(jxb_id="T2", kch_id="K2", kcmc="无明细课", jxbmc="无明细课-01", manual_senior=True)
 
     assert compute_course_probability(course).p is None
+
+
+def test_zero_capacity_with_breakdown_treated_as_unfetched_quota():
+    # Regression: capacity=0 from partial scan must not be treated as 0 seats -> 0.0%
+    course = _make(cap=0, senior=0, preset=38, plan=2)
+    res = compute_course_probability(course)
+    assert res.has_breakdown is True
+    assert res.p is None
+    assert res.p_raw is None
+    assert res.remaining_for_plan is None
+    assert "(? - 0 - 38) / 2" in res.formula_text
+
+    # Senior tier with missing capacity also waits for quota
+    course.manual_senior = True
+    senior_res = compute_course_probability(course)
+    assert senior_res.p is None
+    assert "(? - 38) / 0" in senior_res.formula_text
+
+    # Manual preset still evaluates to 100% regardless of quota
+    course.manual_senior = False
+    course.manual_preset = True
+    preset_res = compute_course_probability(course)
+    assert preset_res.p == 1.0

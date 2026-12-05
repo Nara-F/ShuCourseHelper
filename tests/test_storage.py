@@ -337,3 +337,129 @@ def test_one_click_apply_requires_a_fresh_confirmation(tmp_path: Path, change: s
     assert result["preview_required"] is True
     assert fake.drop_attempts == 0
     assert not fake.enrolled
+
+
+def test_reimport_with_zero_capacity_preserves_existing_quota_and_metadata(tmp_path: Path):
+    storage = CourseStorage(tmp_path / "preserve_cap.sqlite3")
+    api = HelperAPI(storage=storage)
+
+    api.import_courses(
+        [
+            {
+                "jxb_id": "J_DS_10",
+                "kch_id": "JBK1235005",
+                "kcmc": "数据结构",
+                "jxbmc": "数据结构-0010",
+                "credits": 5.0,
+                "teacher": "李老师",
+                "campus": "宝山主区",
+                "college": "计算机工程与科学学院",
+                "remark": "备注信息",
+                "teaching_mode": "--",
+                "capacity": 67,
+                "ref_enrolled": 42,
+                "source": "live_search",
+                "breakdown": {"preset_count": 38, "plan_count": 2, "senior_count": 0, "total_real": 40},
+            }
+        ]
+    )
+
+    # Simulate partial re-import from ChoosedDisplay / page_scan where capacity & campus are missing
+    state = api.import_courses(
+        [
+            {
+                "jxb_id": "J_DS_10",
+                "kch_id": "JBK1235005",
+                "kcmc": "数据结构",
+                "jxbmc": "数据结构-0010",
+                "capacity": 0,
+                "ref_enrolled": 0,
+                "campus": "",
+                "college": "",
+                "source": "page_scan",
+            }
+        ]
+    )["state"]
+
+    [saved] = state["courses"]
+    assert saved["capacity"] == 67
+    assert saved["ref_enrolled"] == 42
+    assert saved["campus"] == "宝山主区"
+    assert saved["college"] == "计算机工程与科学学院"
+    assert saved["remark"] == "备注信息"
+    assert saved["probability"]["p_percent"] == 100.0
+
+
+def test_fetch_selected_and_refresh_pool_backfill_zero_capacity(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("shucoursehelper.api.time.sleep", lambda _: None)
+    storage = CourseStorage(tmp_path / "backfill_cap.sqlite3")
+    api = HelperAPI(storage=storage)
+    bridge = Mock()
+    bridge.fetch_selected_courses.return_value = [
+        {
+            "jxb_id": "J_PRESET",
+            "kch_id": "GBK2000006",
+            "kcmc": "毛概",
+            "jxbmc": "毛概-0009",
+            "schedule_text": "星期一第1-2节{1-16周}",
+            "capacity": 0,
+            "ref_enrolled": 0,
+            "is_preset": True,
+        }
+    ]
+    bridge.fetch_course_classes_by_code.return_value = {
+        "J_PRESET": {
+            "jxb_id": "J_PRESET",
+            "do_jxb_id": "DO_PRESET",
+            "kch_id": "GBK2000006",
+            "capacity": 135,
+            "ref_enrolled": 131,
+            "campus": "宝山主区",
+            "college": "马克思主义学院",
+        }
+    }
+    bridge.fetch_breakdown.return_value = {
+        "preset_count": 111,
+        "plan_count": 46,
+        "senior_count": 8,
+        "other_count": 2,
+        "total_real": 167,
+        "my_tier": "培养方案已选人数",
+    }
+    api.bridge = bridge
+
+    selected_res = api.fetch_live_selected(fetch_breakdowns=True)
+    assert selected_res["ok"] is True
+    [cand] = selected_res["selected"]
+    assert cand["capacity"] == 135
+    assert cand["ref_enrolled"] == 131
+    assert cand["campus"] == "宝山主区"
+    assert cand["is_preset"] is True
+    assert cand["probability"]["p"] == pytest.approx((135 - 8 - 111) / 46, abs=1e-5)
+
+    # Also verify refresh_pool_breakdowns repairs an already-stored capacity=0 course
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="J_LEGACY_ZERO",
+            kch_id="GBK2000006",
+            kcmc="毛概",
+            jxbmc="毛概-0009",
+            capacity=0,
+            source="page_scan",
+        )
+    )
+    bridge.fetch_course_classes_by_code.return_value = {
+        "J_LEGACY_ZERO": {
+            "jxb_id": "J_LEGACY_ZERO",
+            "capacity": 135,
+            "ref_enrolled": 131,
+            "campus": "宝山主区",
+        }
+    }
+    refreshed = api.refresh_pool_breakdowns()
+    assert refreshed["ok"] is True
+    assert refreshed["updated"] == 1
+    [repaired] = refreshed["state"]["courses"]
+    assert repaired["capacity"] == 135
+    assert repaired["campus"] == "宝山主区"
+    assert repaired["probability"]["p"] == pytest.approx((135 - 8 - 111) / 46, abs=1e-5)

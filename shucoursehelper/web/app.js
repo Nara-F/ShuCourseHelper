@@ -72,6 +72,10 @@
     return prefix + (prob?.p == null ? '待采集' : `${prob.p_percent.toFixed(0)}%`);
   }
 
+  function capText(cap) {
+    return cap > 0 ? String(cap) : '?';
+  }
+
   function probabilityTierOptions(prefix, selected = 'plan') {
     return Object.entries(PROBABILITY_TIER_LABELS).map(([tier, label]) => `
       <div>
@@ -573,7 +577,7 @@
                title="${esc(c.jxbmc)} | ${esc(c.teacher)} | ${esc(ev.slot.raw)}">
             <span class="tt-card-title">${c.desire === 'must' ? '★ ' : ''}${esc(c.kcmc || c.jxbmc)}${esc(suffix)}</span>
             <span class="tt-card-meta">${esc(c.teacher || '未知教师')} · ${esc(ev.slot.week_label || '')}</span>
-            <span class="tt-card-meta">${esc(c.campus || '')} ${c.breakdown ? `实${c.breakdown.total_real}/${c.capacity}` : `${c.ref_enrolled}/${c.capacity}`}</span>
+            <span class="tt-card-meta">${esc(c.campus || '')} ${c.breakdown ? `实${c.breakdown.total_real}/${capText(c.capacity)}` : `${c.ref_enrolled}/${capText(c.capacity)}`}</span>
             <span class="tt-card-badges">${badges.join('')}</span>
           </button>
         `;
@@ -1172,8 +1176,8 @@
         const sameConfs = (c.conflicts || []).filter((x) => x.reasons.includes('same_course')).length;
         const timeConfs = (c.conflicts || []).filter((x) => x.reasons.includes('time_overlap')).length;
         const bdLine = bd
-          ? `实时 ${bd.total_real}/${c.capacity}（预${bd.preset_count} 培${bd.plan_count} 高${bd.senior_count} 其${bd.other_count}）`
-          : `列表参考 ${c.ref_enrolled}/${c.capacity}（未采集明细）`;
+          ? `实时 ${bd.total_real}/${capText(c.capacity)}（预${bd.preset_count} 培${bd.plan_count} 高${bd.senior_count} 其${bd.other_count}）`
+          : `列表参考 ${c.ref_enrolled}/${capText(c.capacity)}（未采集明细）`;
 
         return `
           <div class="pool-card desire-${esc(c.desire)}">
@@ -1222,16 +1226,22 @@
     }
 
     const sorted = [...appState.courses].sort((a, b) => {
-      const remA = (a.capacity || 0) - (a.breakdown ? a.breakdown.total_real : a.ref_enrolled || 0);
-      const remB = (b.capacity || 0) - (b.breakdown ? b.breakdown.total_real : b.ref_enrolled || 0);
+      const hasCapA = (a.capacity || 0) > 0;
+      const hasCapB = (b.capacity || 0) > 0;
+      if (hasCapA !== hasCapB) return hasCapA ? -1 : 1;
+      if (!hasCapA) return 0;
+      const remA = a.capacity - (a.breakdown ? a.breakdown.total_real : a.ref_enrolled || 0);
+      const remB = b.capacity - (b.breakdown ? b.breakdown.total_real : b.ref_enrolled || 0);
       return remB - remA;
     });
 
     box.innerHTML = sorted
       .map((c) => {
         const cur = c.breakdown ? c.breakdown.total_real : c.ref_enrolled || 0;
-        const rem = (c.capacity || 0) - cur;
-        const tagCls = rem > 0 ? 'good' : 'low';
+        const hasCap = (c.capacity || 0) > 0;
+        const rem = hasCap ? c.capacity - cur : null;
+        const tagCls = !hasCap ? 'mid' : rem > 0 ? 'good' : 'low';
+        const remText = !hasCap ? '容量待补全' : rem < 0 ? `超容 ${Math.abs(rem)}` : `余 ${rem}`;
         return `
           <div class="pool-card desire-${esc(c.desire)}">
             <div class="pool-head">
@@ -1239,11 +1249,11 @@
                 <div class="pool-title">${esc(c.jxbmc)}</div>
                 <div class="muted">${esc(c.kch_id)} · ${esc(c.teacher)} · ${esc(c.campus)}</div>
               </div>
-              <span class="metric-tag ${tagCls}">${rem < 0 ? `超容 ${Math.abs(rem)}` : `余 ${rem}`}</span>
+              <span class="metric-tag ${tagCls}">${remText}</span>
             </div>
             <div class="pool-meta">
               <div>${esc((c.schedule_text || '').replace(/\n/g, ' / '))}</div>
-              <div>人数：${cur} / ${c.capacity} ${c.breakdown ? '（实时统计）' : '（列表参考）'}</div>
+              <div>人数：${cur} / ${capText(c.capacity)} ${c.breakdown ? '（实时统计）' : '（列表参考）'}</div>
               ${c.probability?.tier && c.probability.tier !== 'plan' ? `<div><span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability)}</span></div>` : ''}
             </div>
           </div>
@@ -1281,7 +1291,7 @@
           <div class="tier-item ${bd.my_tier.includes('高年级') ? 'mine' : ''}"><span>高年级已选人数</span><b>${bd.senior_count}</b></div>
           <div class="tier-item ${bd.my_tier.includes('其他') ? 'mine' : ''}"><span>其他已选人数</span><b>${bd.other_count}</b></div>
         </div>
-        <div class="muted" style="margin-top:6px">已选总计：<b>${bd.total_real}</b> / 总名额 <b>${c.capacity}</b> ${bd.my_tier ? `· 明细档位 ★${esc(bd.my_tier)}` : ''}</div>`
+        <div class="muted" style="margin-top:6px">已选总计：<b>${bd.total_real}</b> / 总名额 <b>${c.capacity > 0 ? c.capacity : '待补全'}</b> ${bd.my_tier ? `· 明细档位 ★${esc(bd.my_tier)}` : ''}</div>`
       : `<div class="muted">尚未采集该教学班的人数明细，请点击顶部“↻ 刷新明细”。</div>`;
 
     const conflictHtml = (c.conflicts || []).length
@@ -1376,8 +1386,8 @@
   function importBreakdownMarkup(course) {
     const bd = course.breakdown;
     return bd
-      ? `实${bd.total_real}/${course.capacity}<br/><span class="muted">预${bd.preset_count} 培${bd.plan_count} 高${bd.senior_count} 其${bd.other_count}</span>`
-      : `参考 ${course.ref_enrolled}/${course.capacity}`;
+      ? `实${bd.total_real}/${capText(course.capacity)}<br/><span class="muted">预${bd.preset_count} 培${bd.plan_count} 高${bd.senior_count} 其${bd.other_count}</span>`
+      : `参考 ${course.ref_enrolled}/${capText(course.capacity)}`;
   }
 
   function importProbabilityMarkup(course, saved) {
@@ -1451,7 +1461,7 @@
       const { course: c, idx, early8, conflict } = entry;
       const saved = existingCourses.get(c.jxb_id);
       const selection = selectionState.get(c.jxb_id);
-      const desire = selection?.desire || defaultDesire;
+      const desire = selection?.desire || saved?.desire || defaultDesire;
       const conflictNames = conflict.conflicts.map((x) => x.jxbmc).join('、');
 
       let conflictBadgeHtml = '';
@@ -2264,22 +2274,33 @@
 
     // Import already selected from SHU
     document.getElementById('btn-scan-selected').addEventListener('click', async () => {
+      const fetchBd = document.getElementById('scan-fetch-bd').checked;
       const statusEl = document.getElementById('scan-status');
-      statusEl.textContent = '正在读取教务当前已选课程...';
-      const res = await api().fetch_live_selected();
-      if (!res.ok) {
-        statusEl.textContent = '读取失败：' + res.error;
-        toast(res.error, 'err');
-        return;
+      const btn = document.getElementById('btn-scan-selected');
+      btn.disabled = true;
+      statusEl.textContent = fetchBd
+        ? '正在读取教务已选课程并补全课容量与人数明细...'
+        : '正在读取教务当前已选课程并补全课容量...';
+      try {
+        const res = await api().fetch_live_selected(fetchBd, 350);
+        if (!res.ok) {
+          statusEl.textContent = '读取失败：' + res.error;
+          toast(res.error, 'err');
+          return;
+        }
+        const list = (res.selected || []).map((s) => ({
+          ...s,
+          source: s.source || 'page_scan',
+          probability: s.probability || { p: null, p_percent: null },
+        }));
+        appState.scanCandidates = list;
+        statusEl.textContent = `读取到 ${list.length} 门当前教务已选课程（勾选后导入）。`;
+        renderImportCandidates('imp-scan-results', appState.scanCandidates, 'scan');
+      } catch (err) {
+        statusEl.textContent = `读取失败。${err.message}`;
+      } finally {
+        btn.disabled = false;
       }
-      const list = (res.selected || []).map((s) => ({
-        ...s,
-        source: 'page_scan',
-        probability: { p: null, p_percent: null },
-      }));
-      appState.scanCandidates = list;
-      statusEl.textContent = `读取到 ${list.length} 门当前教务已选课程（勾选后导入）。`;
-      renderImportCandidates('imp-scan-results', appState.scanCandidates, 'scan');
     });
 
     // Check-all & batch desire for import tables

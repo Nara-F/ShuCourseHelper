@@ -55,11 +55,28 @@ def compute_course_probability(course: CourseClass) -> ProbabilityResult:
     tier = course.probability_tier
     bd = course.breakdown
     p_raw = None
+    quota_label = str(total_quota) if total_quota > 0 else "?"
     if bd is None:
         senior = preset = plan = remaining = None
         p = None
-        formula_text = f"({total_quota} - ?) / ?" if tier == ProbabilityTier.SENIOR else f"({total_quota} - ? - ?) / ?"
+        formula_text = (
+            f"({quota_label} - ?) / ?"
+            if tier == ProbabilityTier.SENIOR
+            else f"({quota_label} - ? - ?) / ?"
+        )
         note = "尚未获取人数明细，请先刷新人数明细"
+    elif total_quota <= 0:
+        senior = max(0, int(bd.senior_count or 0))
+        preset = max(0, int(bd.preset_count or 0))
+        plan = max(0, int(bd.plan_count or 0))
+        remaining = None
+        p = None
+        formula_text = (
+            f"(? - {preset}) / {senior}"
+            if tier == ProbabilityTier.SENIOR
+            else f"(? - {senior} - {preset}) / {plan}"
+        )
+        note = "缺少总名额（课容量），请点击「刷新明细」自动补全"
     else:
         senior = max(0, int(bd.senior_count or 0))
         preset = max(0, int(bd.preset_count or 0))

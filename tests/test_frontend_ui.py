@@ -348,3 +348,58 @@ def test_multi_arrangement_diff_modal_and_timetable_roles(tmp_path: Path, node: 
     assert tt["roles"]["COMMON_1"] == "common"
     assert tt["roles"]["SWAP_A"] == "base"
     assert tt["roles"]["SWAP_B"] == "alt"
+
+
+def test_zero_capacity_renders_placeholder_without_slash_zero_and_preserves_saved_desire(tmp_path: Path, node: str):
+    storage = CourseStorage(tmp_path / "zero_cap_ui.sqlite3")
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="SAVED_ZERO",
+            kch_id="K_ZERO",
+            kcmc="毛概",
+            jxbmc="毛概-0009",
+            schedule_text="星期一第3-4节{1-16周}",
+            desire="must",
+            capacity=0,
+            source="page_scan",
+            breakdown=Breakdown(preset_count=38, plan_count=2, total_real=40),
+        )
+    )
+    api = HelperAPI(storage)
+    state = api.set_mode("round2")
+    cand = {
+        **_cand("SAVED_ZERO", "K_ZERO", "星期一第3-4节{1-16周}"),
+        "capacity": 0,
+        "breakdown": {"preset_count": 38, "plan_count": 2, "senior_count": 0, "other_count": 0, "total_real": 40},
+        "probability": {"p": None, "p_percent": None, "tier": "plan"},
+    }
+    completed = subprocess.run(
+        [
+            node,
+            "-e",
+            _NODE_HARNESS.replace(
+                "process.stdout.write(JSON.stringify({",
+                "process.stdout.write(JSON.stringify({\n  liveHtml,\n  ttHtml: getEl('timetable-grid').innerHTML,\n  r2Html: getEl('round2-list').innerHTML,",
+            ),
+        ],
+        input=json.dumps(
+            {
+                "appJsPath": str(APP_JS),
+                "state": state,
+                "candidates": [cand],
+                "excludeEarly": False,
+                "reduceConflict": False,
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    out = json.loads(completed.stdout)
+    assert "实40/?" in out["liveHtml"]
+    assert "实40/0" not in out["liveHtml"]
+    assert '<option value="must" selected>' in out["liveHtml"]
+    assert "实40/?" in out["ttHtml"]
+    assert "容量待补全" in out["r2Html"]
+    assert "超容" not in out["r2Html"]

@@ -110,6 +110,31 @@ class CourseStorage:
         bd_json = json.dumps(bd.to_dict(), ensure_ascii=False) if bd else None
         desire = DesireLevel.coerce(course.desire).value
 
+        preserve = existing is not None and course.source != "manual"
+        in_cap = int(course.capacity or 0)
+        in_ref = int(course.ref_enrolled or 0)
+        capacity = in_cap if (in_cap > 0 or not preserve) else int(existing.capacity or 0)
+        ref_enrolled = (
+            in_ref
+            if (in_cap > 0 or in_ref > 0 or not preserve)
+            else int(existing.ref_enrolled or 0)
+        )
+        kch_id = course.kch_id or (existing.kch_id if preserve else "")
+        kcmc = course.kcmc or (existing.kcmc if preserve else "")
+        jxbmc = course.jxbmc or (existing.jxbmc if preserve else "")
+        credits = float(course.credits or 0.0) or (float(existing.credits or 0.0) if preserve else 0.0)
+        teacher = course.teacher or (existing.teacher if preserve else "")
+        teacher_title = course.teacher_title or (existing.teacher_title if preserve else "")
+        teacher_id = course.teacher_id or (existing.teacher_id if preserve else "")
+        schedule_text = course.schedule_text or (existing.schedule_text if preserve else "")
+        location = course.location or (existing.location if preserve else "")
+        campus = course.campus or (existing.campus if preserve else "")
+        college = course.college or (existing.college if preserve else "")
+        remark = course.remark or (existing.remark if preserve else "")
+        teaching_mode = course.teaching_mode or (existing.teaching_mode if preserve else "")
+        kklxdm = course.kklxdm or (existing.kklxdm if preserve else "")
+        xkkz_id = course.xkkz_id or (existing.xkkz_id if preserve else "")
+
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -158,24 +183,24 @@ class CourseStorage:
                 """,
                 (
                     course.jxb_id,
-                    course.do_jxb_id or course.jxb_id,
-                    course.kch_id,
-                    course.kcmc,
-                    course.jxbmc,
-                    float(course.credits or 0.0),
-                    course.teacher,
-                    course.teacher_title,
-                    course.teacher_id,
-                    course.schedule_text,
-                    course.location,
-                    course.campus,
-                    course.college,
-                    course.remark,
-                    course.teaching_mode,
-                    int(course.capacity or 0),
-                    int(course.ref_enrolled or 0),
-                    course.kklxdm,
-                    course.xkkz_id,
+                    course.do_jxb_id or (existing.do_jxb_id if preserve else "") or course.jxb_id,
+                    kch_id,
+                    kcmc,
+                    jxbmc,
+                    credits,
+                    teacher,
+                    teacher_title,
+                    teacher_id,
+                    schedule_text,
+                    location,
+                    campus,
+                    college,
+                    remark,
+                    teaching_mode,
+                    capacity,
+                    ref_enrolled,
+                    kklxdm,
+                    xkkz_id,
                     course.cxbj,
                     course.xxkbj,
                     desire,
@@ -215,10 +240,15 @@ class CourseStorage:
         now = _now_iso()
         bd_json = json.dumps(breakdown.to_dict(), ensure_ascii=False)
         with self._lock, self._connect() as conn:
-            if capacity is not None and ref_enrolled is not None:
+            if capacity is not None and capacity > 0 and ref_enrolled is not None:
                 cur = conn.execute(
                     "UPDATE courses SET breakdown_json = ?, capacity = ?, ref_enrolled = ?, updated_at = ? WHERE jxb_id = ?",
                     (bd_json, int(capacity), int(ref_enrolled), now, jxb_id),
+                )
+            elif capacity is not None and capacity > 0:
+                cur = conn.execute(
+                    "UPDATE courses SET breakdown_json = ?, capacity = ?, updated_at = ? WHERE jxb_id = ?",
+                    (bd_json, int(capacity), now, jxb_id),
                 )
             else:
                 cur = conn.execute(

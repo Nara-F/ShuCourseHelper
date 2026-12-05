@@ -280,7 +280,7 @@ def generate_arrangements(
         must_p = math.prod(it.effective_p() for it in must_items) if must_items else 1.0
         sum_p = sum(it.effective_p() for it in items)
         avg_p = sum_p / len(items) if items else 0.0
-        has_unfetched = any(not it.prob.has_breakdown for it in items)
+        has_unfetched = any(not it.prob.has_breakdown or it.prob.p is None for it in items)
 
         results.append(
             Arrangement(

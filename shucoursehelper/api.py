@@ -379,17 +379,125 @@ class HelperAPI:
                 result["exclude_early_morning"] = True
         return result
 
+    @staticmethod
+    def _resolve_class_meta(
+        bridge: Any,
+        kch_id: str,
+        jxb_id: str,
+        cache: dict[str, dict[str, dict[str, Any]]],
+    ) -> dict[str, Any]:
+        if not bridge or not kch_id or not jxb_id:
+            return {}
+        if kch_id not in cache:
+            by_code: dict[str, dict[str, Any]] = {}
+            fetch_by_code = getattr(bridge, "fetch_course_classes_by_code", None)
+            if callable(fetch_by_code):
+                try:
+                    res = fetch_by_code(kch_id)
+                    if isinstance(res, dict):
+                        by_code = {str(k): v for k, v in res.items() if isinstance(v, dict)}
+                except Exception:
+                    by_code = {}
+            cache[kch_id] = by_code
+        found = cache[kch_id].get(jxb_id)
+        if isinstance(found, dict) and found:
+            return found
+        resolve_one = getattr(bridge, "resolve_fresh_do_jxb_id", None)
+        if callable(resolve_one):
+            try:
+                single = resolve_one(kch_id, jxb_id)
+                if isinstance(single, dict) and single:
+                    cache[kch_id][jxb_id] = single
+                    return single
+            except Exception:
+                pass
+        return {}
+
+    def _backfill_missing_capacities(
+        self, raw_items: list[dict[str, Any]], delay_s: float = 0.2
+    ) -> list[dict[str, Any]]:
+        if not raw_items:
+            return []
+        saved_by_id = {c.jxb_id: c for c in self.storage.list_courses()}
+        meta_cache: dict[str, dict[str, dict[str, Any]]] = {}
+        queried_codes = 0
+        out: list[dict[str, Any]] = []
+
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            jxb_id = str(item.get("jxb_id") or "").strip()
+            kch_id = str(item.get("kch_id") or "").strip()
+            cap = int(item.get("capacity") or 0)
+            if cap > 0 or not jxb_id or jxb_id.startswith(("MANUAL_", "DEMO_")):
+                out.append(item)
+                continue
+
+            live_meta: dict[str, Any] = {}
+            if self.bridge and kch_id:
+                is_new_code = kch_id not in meta_cache
+                if is_new_code and queried_codes > 0 and delay_s > 0:
+                    time.sleep(delay_s)
+                live_meta = self._resolve_class_meta(self.bridge, kch_id, jxb_id, meta_cache)
+                if is_new_code:
+                    queried_codes += 1
+
+            saved = saved_by_id.get(jxb_id)
+            live_cap = int(live_meta.get("capacity") or 0)
+            merged_cap = live_cap or (int(saved.capacity or 0) if saved else 0)
+            merged_ref = (
+                int(live_meta.get("ref_enrolled") or 0)
+                if live_cap > 0
+                else (int(item.get("ref_enrolled") or 0) or (int(saved.ref_enrolled or 0) if saved else 0))
+            )
+
+            merged = {
+                **item,
+                "capacity": merged_cap,
+                "ref_enrolled": merged_ref,
+            }
+            for field in (
+                "do_jxb_id",
+                "kcmc",
+                "jxbmc",
+                "teacher",
+                "teacher_title",
+                "teacher_id",
+                "schedule_text",
+                "location",
+                "campus",
+                "college",
+                "remark",
+                "teaching_mode",
+                "kklxdm",
+                "xkkz_id",
+            ):
+                if not merged.get(field):
+                    val = live_meta.get(field) or (getattr(saved, field, "") if saved else "")
+                    if val:
+                        merged[field] = val
+            if not float(merged.get("credits") or 0.0):
+                cred = float(live_meta.get("credits") or (saved.credits if saved else 0.0) or 0.0)
+                if cred > 0:
+                    merged["credits"] = cred
+            out.append(merged)
+
+        return out
+
     def _live_candidates(
         self, raw_classes: list[dict[str, Any]], fetch_breakdowns: bool, delay_ms: int
     ) -> list[dict[str, Any]]:
         candidates = []
         seen_ids = set()
+        extra_keys = ("is_preset", "status_label", "sxbj", "isktk", "jxbzls")
         for item in raw_classes:
             course = CourseClass.from_dict(item)
             if course.jxb_id and course.jxb_id in seen_ids:
                 continue
             seen_ids.add(course.jxb_id)
+            extras = {k: item[k] for k in extra_keys if k in item}
             candidates.append({
+                **extras,
                 **course.to_dict(),
                 "slots": [slot.to_dict() for slot in parse_schedule(course.schedule_text)],
                 "probability": compute_course_probability(course).to_dict(),
@@ -424,6 +532,7 @@ class HelperAPI:
             return {"ok": True, "candidates": candidates, "partial": True, "warning": "另一批人数明细正在查询"}
 
         enriched = candidates.copy()
+        meta_cache: dict[str, dict[str, dict[str, Any]]] = {}
         completed = 0
         stopped = ""
         next_start = time.monotonic()
@@ -457,12 +566,26 @@ class HelperAPI:
                     continue
                 if breakdown is None:
                     continue
+                live_meta: dict[str, Any] = {}
+                if any(course.capacity <= 0 and course.source != "live_search" for _, course in entries):
+                    live_meta = self._resolve_class_meta(bridge, kch_id, jxb_id, meta_cache)
+                live_cap = int(live_meta.get("capacity") or 0)
+                live_ref = int(live_meta.get("ref_enrolled") or 0)
                 for index, course in entries:
+                    if course.capacity <= 0 and live_cap > 0:
+                        course.capacity = live_cap
+                        course.ref_enrolled = live_ref
                     course.breakdown = breakdown
-                    enriched[index] = {
-                        **enriched[index],
+                    patch: dict[str, Any] = {
                         "breakdown": breakdown.to_dict(),
                         "probability": compute_course_probability(course).to_dict(),
+                    }
+                    if course.capacity > 0 and int(enriched[index].get("capacity") or 0) <= 0:
+                        patch["capacity"] = course.capacity
+                        patch["ref_enrolled"] = course.ref_enrolled
+                    enriched[index] = {
+                        **enriched[index],
+                        **patch,
                     }
                 completed += 1
         finally:
@@ -478,22 +601,22 @@ class HelperAPI:
         if not self.bridge:
             return {"ok": False, "error": "教务页未就绪"}
         try:
-            candidates = self._live_candidates(self.bridge.scan_visible_page(), fetch_breakdowns, delay_ms)
+            raw_rows = self._backfill_missing_capacities(self.bridge.scan_visible_page())
+            candidates = self._live_candidates(raw_rows, fetch_breakdowns, delay_ms)
             return {"ok": True, "candidates": candidates}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def fetch_live_selected(self) -> dict[str, Any]:
+    def fetch_live_selected(self, fetch_breakdowns: bool = False, delay_ms: int = 350) -> dict[str, Any]:
         if not self.bridge:
             return {"ok": False, "error": "教务页未就绪", "selected": []}
         try:
-            selected = [
-                {
-                    **item,
-                    "slots": [slot.to_dict() for slot in parse_schedule(item.get("schedule_text"))],
-                }
+            raw_selected = [
+                {**item, "source": item.get("source") or "page_scan"}
                 for item in self.bridge.fetch_selected_courses()
             ]
+            filled = self._backfill_missing_capacities(raw_selected)
+            selected = self._live_candidates(filled, fetch_breakdowns, delay_ms)
             return {"ok": True, "selected": selected}
         except Exception as exc:
             return {"ok": False, "error": str(exc), "selected": []}
@@ -503,6 +626,7 @@ class HelperAPI:
             return {"ok": False, "error": "教务页未就绪"}
         courses = self.storage.list_courses()
         delay_s = max(0.2, min(3.0, (delay_ms or 380) / 1000.0))
+        meta_cache: dict[str, dict[str, dict[str, Any]]] = {}
         updated = 0
         failed: list[dict[str, str]] = []
 
@@ -510,10 +634,26 @@ class HelperAPI:
             if not c.kch_id or not c.jxb_id or c.source == "demo":
                 continue
             try:
+                if c.capacity <= 0 and c.source != "manual" and not c.jxb_id.startswith("MANUAL_"):
+                    live_meta = self._resolve_class_meta(self.bridge, c.kch_id, c.jxb_id, meta_cache)
+                    live_cap = int(live_meta.get("capacity") or 0)
+                    if live_cap > 0:
+                        c.capacity = live_cap
+                        c.ref_enrolled = int(live_meta.get("ref_enrolled") or c.ref_enrolled or 0)
+                        for field in ("do_jxb_id", "campus", "college", "remark", "teaching_mode", "location"):
+                            if not getattr(c, field, "") and live_meta.get(field):
+                                setattr(c, field, str(live_meta[field]))
+                        self.storage.upsert_course(c)
+
                 bd_dict = self.bridge.fetch_breakdown(c.kch_id, c.jxb_id)
                 bd = Breakdown.from_dict(bd_dict)
                 if bd:
-                    self.storage.update_breakdown(c.jxb_id, bd)
+                    self.storage.update_breakdown(
+                        c.jxb_id,
+                        bd,
+                        capacity=c.capacity if c.capacity > 0 else None,
+                        ref_enrolled=c.ref_enrolled if c.capacity > 0 else None,
+                    )
                     updated += 1
             except Exception as exc:
                 failed.append({"jxb_id": c.jxb_id, "jxbmc": c.jxbmc, "error": str(exc)})

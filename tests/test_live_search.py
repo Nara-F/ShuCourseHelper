@@ -252,3 +252,94 @@ def test_live_search_excludes_early_morning_classes_alone_and_with_day_filter(tm
     )
     assert tue_no_early["ok"], tue_no_early
     assert [c["jxb_id"] for c in tue_no_early["candidates"]] == ["TUE_SAFE"]
+
+
+def test_search_and_exact_lookup_recover_capacity_from_fallback_fields_and_hidden_part_list(node):
+    # 1) When detail jxbrl is '0', fall back to PartDisplay jxbrl / zrl
+    classes = {
+        "C_FALLBACK": [
+            _section("J_PART_CAP", "星期一第3-4节", jxbrl="0", yxzrs="12"),
+            _section("J_ZRL_CAP", "星期二第3-4节", jxbrl="", zrl="55", jxbrs="30"),
+        ],
+        "C_HIDDEN_IN_PART": [
+            _section("J_ENROLLED", "星期三第5-6节", jxbrl="67", yxzrs="42", xqumc="宝山主区"),
+        ],
+    }
+    rows = [
+        {"kch_id": "C_FALLBACK", "jxb_id": "J_PART_CAP", "jxbrl": "80"},
+    ]
+    portal = _FixturePortal(node, classes, rows=rows)
+    bridge = ShuPortalBridge(portal)
+
+    search_res = bridge.search_courses("C_FALLBACK", max_courses=2)
+    by_id = {c["jxb_id"]: c for c in search_res["classes"]}
+    assert by_id["J_PART_CAP"]["capacity"] == 80
+    assert by_id["J_ZRL_CAP"]["capacity"] == 55
+    assert by_id["J_ZRL_CAP"]["ref_enrolled"] == 30
+
+    # 2) Even if PartDisplay omits C_HIDDEN_IN_PART (already enrolled/preset), exact lookup queries JxbWithKch directly
+    resolved = bridge.resolve_fresh_do_jxb_id("C_HIDDEN_IN_PART", "J_ENROLLED")
+    assert resolved["capacity"] == 67
+    assert resolved["ref_enrolled"] == 42
+    assert resolved["campus"] == "宝山主区"
+
+
+def test_visible_page_scan_parses_capacity_across_dom_variants(node):
+    from shucoursehelper.shu_bridge import JS_SCAN_VISIBLE_PAGE
+
+    dom_harness = r"""
+    const jsCode = require('node:fs').readFileSync(0, 'utf8');
+    const makeEl = (props = {}) => ({
+      tagName: props.tagName || 'TD',
+      textContent: props.textContent || '',
+      innerText: props.innerText || props.textContent || '',
+      value: props.value || '',
+      id: props.id || '',
+      getAttribute: () => '',
+      closest: () => props.panel || null,
+      querySelector: (sel) => (props.map && props.map[sel]) || null,
+      querySelectorAll: (sel) => (props.allMap && props.allMap[sel]) || [],
+    });
+
+    // Row 1: .jxbrl is outside .rsxx and is an <input>
+    const row1 = makeEl({
+      id: 'tr_J1',
+      panel: makeEl({ id: 'panel_K1', map: { '.kcmc a': makeEl({ textContent: '数据结构' }) } }),
+      map: {
+        '.kch_id': makeEl({ tagName: 'INPUT', value: 'K1' }),
+        '.jxbmc': makeEl({ textContent: '数据结构-0010' }),
+        '.jxbrs': makeEl({ textContent: '42' }),
+        '.jxbrl': makeEl({ tagName: 'INPUT', value: '67' }),
+      },
+    });
+    // Row 2: .rsxx has plain text "38/50" without child .jxbrs/.jxbrl spans
+    const row2 = makeEl({
+      id: 'tr_J2',
+      panel: makeEl({ id: 'panel_K2', map: { '.kcmc a': makeEl({ textContent: '信息论' }) } }),
+      map: {
+        '.kch_id': makeEl({ textContent: 'K2' }),
+        '.jxbmc': makeEl({ textContent: '信息论-0003' }),
+        '.rsxx': makeEl({ textContent: '38 / 50' }),
+      },
+    });
+
+    global.document = {
+      getElementById: () => ({ value: '' }),
+      querySelectorAll: (sel) => (sel === 'tr.body_tr' ? [row1, row2] : []),
+    };
+    process.stdout.write(eval(jsCode));
+    """
+    completed = subprocess.run(
+        [node, "-e", dom_harness],
+        input=JS_SCAN_VISIBLE_PAGE,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    parsed = json.loads(completed.stdout)
+    assert parsed["ok"] is True
+    assert [(c["jxb_id"], c["ref_enrolled"], c["capacity"]) for c in parsed["classes"]] == [
+        ("J1", 42, 67),
+        ("J2", 38, 50),
+    ]

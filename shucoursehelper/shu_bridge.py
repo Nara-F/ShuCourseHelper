@@ -95,23 +95,46 @@ JS_CHECK_STATUS = r"""
 JS_SCAN_VISIBLE_PAGE = r"""
 (function() {
   const clean = (el) => ((el && el.textContent) || '').replace(/\s+/g, ' ').trim();
+  const readVal = (el) => {
+    if (!el) return '';
+    const v = (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA')
+      ? el.value
+      : el.textContent;
+    return String(v || '').replace(/\s+/g, ' ').trim();
+  };
   const cleanMulti = (el) => ((el && (el.innerText || el.textContent)) || '')
     .split('\n').map(s => s.trim()).filter(Boolean).join('\n');
+  const posInt = (...vals) => {
+    for (const v of vals) {
+      const n = parseInt(String(v ?? '').trim(), 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return 0;
+  };
+  const nonNegInt = (...vals) => {
+    for (const v of vals) {
+      const m = String(v ?? '').trim().match(/^\d+/);
+      if (m) return parseInt(m[0], 10);
+    }
+    return 0;
+  };
 
   const rows = document.querySelectorAll('tr.body_tr');
   const out = [];
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
+    const panel = row.closest('.panel');
     const rawId = row.id ? row.id.replace(/^tr_/, '') : '';
-    const jxb_id = rawId || clean(row.querySelector('.jxb_id')) || clean(row.querySelector('td:first-child'));
-    const do_jxb_id = clean(row.querySelector('.do_jxb_id')) || jxb_id;
-    const kch_id = clean(row.querySelector('.kch_id'));
+    const jxb_id = rawId || readVal(row.querySelector('.jxb_id')) || clean(row.querySelector('td:first-child'));
+    const do_jxb_id = readVal(row.querySelector('.do_jxb_id')) || jxb_id;
+    const kch_id = readVal(row.querySelector('.kch_id'))
+      || readVal(panel && panel.querySelector('.kch_id, input[name="kch_id"]'))
+      || ((panel && panel.id ? panel.id.replace(/^panel_/, '') : '').trim());
     if (!jxb_id || !kch_id) continue;
 
-    const panel = row.closest('.panel');
     const kcmcRaw = clean(panel && panel.querySelector('.kcmc a')) || clean(row.querySelector('.jxbmc')).replace(/-\d+$/, '');
     const jxbmc = clean(row.querySelector('.jxbmc')) || kcmcRaw;
-    const credits = parseFloat(clean(row.querySelector('.jxbxf')) || '0') || 0;
+    const credits = parseFloat(readVal(row.querySelector('.jxbxf')) || '0') || 0;
     const teacher = clean(row.querySelector('.jsxm'));
     const teacher_title = clean(row.querySelector('.jszc'));
     const tOnclick = (row.querySelector('.jsxmzc a') && row.querySelector('.jsxmzc a').getAttribute('onclick')) || '';
@@ -123,9 +146,29 @@ JS_SCAN_VISIBLE_PAGE = r"""
     const campus = clean(row.querySelector('.xqumc'));
     const remark = clean(row.querySelector('.xkbz'));
     const teaching_mode = clean(row.querySelector('.jxms'));
-    const ref_enrolled = parseInt(clean(row.querySelector('.rsxx .jxbrs')) || '0', 10) || 0;
-    const capacity = parseInt(clean(row.querySelector('.rsxx .jxbrl')) || '0', 10) || 0;
-    const kklxdm = clean(row.querySelector('.kklxdm')) || ((document.getElementById('kklxdm') || {}).value || '');
+
+    let ratioMatch = clean(row.querySelector('.rsxx')).match(/(\d+)\s*\/\s*(\d+)/);
+    if (!ratioMatch) {
+      const tds = row.querySelectorAll('td');
+      for (let ti = 0; ti < tds.length; ti++) {
+        const tm = clean(tds[ti]).match(/^(\d+)\s*\/\s*(\d+)$/);
+        if (tm) { ratioMatch = tm; break; }
+      }
+    }
+    const ref_enrolled = nonNegInt(
+      readVal(row.querySelector('.rsxx .jxbrs')),
+      readVal(row.querySelector('.jxbrs')),
+      ratioMatch && ratioMatch[1]
+    );
+    const capacity = posInt(
+      readVal(row.querySelector('.rsxx .jxbrl')),
+      readVal(row.querySelector('.jxbrl')),
+      readVal(row.querySelector('.zrl')),
+      readVal(row.querySelector('.rl')),
+      ratioMatch && ratioMatch[2]
+    );
+
+    const kklxdm = readVal(row.querySelector('.kklxdm')) || ((document.getElementById('kklxdm') || {}).value || '');
     const xkkz_id = (document.getElementById('xkkz_id') || {}).value || '';
     const cxbj = (document.getElementById('cxbj_' + kch_id) || {}).value || '0';
     const xxkbj = (document.getElementById('xxkbj_' + kch_id) || {}).value || '0';
@@ -252,18 +295,20 @@ class ShuPortalBridge:
         }}
 
         const doc = new DOMParser().parseFromString(html, 'text/html');
-        const trs = doc.querySelectorAll('table.formlist tbody tr');
+        const trs = doc.querySelectorAll('table.formlist tr');
         const tiers = [];
         let preset_count = 0, plan_count = 0, senior_count = 0, other_count = 0, total_real = 0;
         let hasTotal = false;
         let my_tier = '';
 
         for (let i = 0; i < trs.length; i++) {{
-          const tds = trs[i].querySelectorAll('td');
-          if (tds.length < 2) continue;
-          const label = (tds[0].textContent || '').replace(/\\s+/g, ' ').trim();
-          const val = parseInt((tds[1].textContent || '').trim(), 10) || 0;
-          const star = tds[2] ? (tds[2].textContent || '').trim() : '';
+          const cells = trs[i].querySelectorAll('td, th');
+          if (cells.length < 2) continue;
+          const label = (cells[0].textContent || '').replace(/\\s+/g, ' ').trim();
+          const numMatch = (cells[1].textContent || '').replace(/,/g, '').trim().match(/\\d+/);
+          if (!numMatch) continue;
+          const val = parseInt(numMatch[0], 10) || 0;
+          const star = cells[2] ? (cells[2].textContent || '').trim() : '';
           const isMine = star.indexOf('★') >= 0 || star.indexOf('*') >= 0;
 
           if (label.indexOf('总计') >= 0) {{
@@ -414,10 +459,41 @@ class ShuPortalBridge:
             }} }});
           }}
         }}
+        let exactFallback = false;
+        if (exactCourse && !courseMap.has(exactCourse)) {{
+          exactFallback = true;
+          courseMap.set(exactCourse, {{
+            row: startRow,
+            course: {{
+              kch_id: exactCourse,
+              kcmc: '',
+              credits: 0,
+              cxbj: '0',
+              fxbj: '0',
+              xxkbj: '0',
+              dzm: '',
+              kklxdm: val('kklxdm')
+            }}
+          }});
+        }}
 
         const cleanHtml = (s) => String(s || '')
           .replace(/<br\\s*\\/?>/gi, '\\n').replace(/<[^>]+>/g, '')
           .replace(/&(?:nbsp|#160|#x0*a0);/gi, ' ').trim();
+        const posInt = (...vals) => {{
+          for (const v of vals) {{
+            const n = parseInt(String(v ?? '').trim(), 10);
+            if (Number.isFinite(n) && n > 0) return n;
+          }}
+          return 0;
+        }};
+        const nonNegInt = (...vals) => {{
+          for (const v of vals) {{
+            const m = String(v ?? '').trim().match(/^\\d+/);
+            if (m) return parseInt(m[0], 10);
+          }}
+          return 0;
+        }};
         const schedulePattern = new RegExp({json.dumps(SCHEDULE_SEGMENT_PATTERN)}, 'g');
         const weekdays = {json.dumps(WEEKDAY_MAP)};
         const clampPeriod = (period) => Math.max(1, Math.min(13, period));
@@ -470,28 +546,29 @@ class ShuPortalBridge:
               teacher = (parts[1] || parts[0] || '').trim();
               teacher_title = (parts[2] || '').trim();
             }}
+            const courseName = cm.kcmc || d.kcmc || m.kcmc || '';
             classes.push({{
               jxb_id: classId,
               do_jxb_id: d.do_jxb_id || d.jxb_id || m.jxb_id || '',
               kch_id: cm.kch_id,
-              kcmc: cm.kcmc || m.kcmc || '',
-              jxbmc: m.jxbmc || d.jxbmc || (cm.kcmc + '-' + (j + 1)),
-              credits: parseFloat(d.xf || cm.credits || '0') || 0,
+              kcmc: courseName,
+              jxbmc: m.jxbmc || d.jxbmc || (courseName ? courseName + '-' + (j + 1) : classId),
+              credits: parseFloat(d.xf || d.jxbxf || cm.credits || m.xf || '0') || 0,
               teacher,
               teacher_title,
               teacher_id,
               schedule_text: schedule,
-              location: cleanHtml(d.jxdd),
-              campus: d.xqumc || '',
-              college: d.kkxymc || '',
-              remark: cleanHtml(d.xkbz),
-              teaching_mode: d.jxms || '',
-              capacity: parseInt(d.jxbrl || '0', 10) || 0,
-              ref_enrolled: parseInt(d.yxzrs || '0', 10) || 0,
-              kklxdm: m.kklxdm || cm.kklxdm || val('kklxdm'),
+              location: cleanHtml(d.jxdd) || cleanHtml(m.jxdd),
+              campus: d.xqumc || m.xqumc || '',
+              college: d.kkxymc || m.kkxymc || '',
+              remark: cleanHtml(d.xkbz) || cleanHtml(m.xkbz),
+              teaching_mode: d.jxms || m.jxms || '',
+              capacity: posInt(d.jxbrl, m.jxbrl, d.zrl, m.zrl, d.rl, m.rl, d.jxbzrl, m.jxbzrl),
+              ref_enrolled: nonNegInt(d.yxzrs, d.jxbrs, m.yxzrs, m.jxbrs),
+              kklxdm: d.kklxdm || m.kklxdm || cm.kklxdm || val('kklxdm'),
               xkkz_id: xkkz_id,
-              cxbj: cm.cxbj || '0',
-              xxkbj: cm.xxkbj || '0',
+              cxbj: d.cxbj || cm.cxbj || '0',
+              xxkbj: d.xxkbj || cm.xxkbj || '0',
               source: 'live_search'
             }});
           }}
@@ -528,6 +605,10 @@ class ShuPortalBridge:
               allClasses.push(...result.classes);
             }}
           }}
+        }}
+
+        if (exactFallback && !allClasses.length && !stopReason && !requestSignal.aborted) {{
+          return {{ courses: [], classes: [], next_offset: null, warning: '' }};
         }}
 
         const interrupted = stopReason || (requestSignal.aborted ? '教务查询超时，请稍后重试' : '');
@@ -583,6 +664,20 @@ class ShuPortalBridge:
         if (!Array.isArray(data)) return { selected: [] };
 
         const cleanHtml = (s) => String(s || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').trim();
+        const posInt = (...vals) => {
+          for (const v of vals) {
+            const n = parseInt(String(v ?? '').trim(), 10);
+            if (Number.isFinite(n) && n > 0) return n;
+          }
+          return 0;
+        };
+        const nonNegInt = (...vals) => {
+          for (const v of vals) {
+            const m = String(v ?? '').trim().match(/^\d+/);
+            if (m) return parseInt(m[0], 10);
+          }
+          return 0;
+        };
         const selected = data.map((m) => {
           let teacher_id = '', teacher = '', teacher_title = '';
           if (m.jsxx) {
@@ -591,9 +686,15 @@ class ShuPortalBridge:
             teacher = (parts[1] || parts[0] || '').trim();
             teacher_title = (parts[2] || '').trim();
           }
+          const jxb_id = m.jxb_id || m.t_jxb_id || '';
+          const domRow = (jxb_id && document.getElementById) ? document.getElementById('tr_' + jxb_id) : null;
+          const domRsText = (domRow && domRow.querySelector) ? ((domRow.querySelector('.rsxx') || {}).textContent || '') : '';
+          const domRatio = domRsText.match(/(\d+)\s*\/\s*(\d+)/);
+          const domCap = (domRow && domRow.querySelector) ? ((domRow.querySelector('.jxbrl') || {}).textContent || '') : '';
+          const domRef = (domRow && domRow.querySelector) ? ((domRow.querySelector('.jxbrs') || {}).textContent || '') : '';
           return {
-            jxb_id: m.jxb_id || m.t_jxb_id || '',
-            do_jxb_id: m.do_jxb_id || m.jxb_id || m.t_jxb_id || '',
+            jxb_id,
+            do_jxb_id: m.do_jxb_id || jxb_id,
             kch_id: m.t_kch_id || m.kch_id || '',
             kcmc: m.kcmc || '',
             jxbmc: m.jxbmc || m.kcmc || '',
@@ -603,11 +704,18 @@ class ShuPortalBridge:
             teacher_id,
             schedule_text: cleanHtml(m.sksj),
             location: cleanHtml(m.jxdd),
+            campus: m.xqumc || m.xqmc || '',
+            college: m.kkxymc || '',
+            remark: cleanHtml(m.xkbz),
+            teaching_mode: m.jxms || '',
+            capacity: posInt(m.jxbrl, m.zrl, m.rl, m.jxbzrl, domCap, domRatio && domRatio[2]),
+            ref_enrolled: nonNegInt(m.yxzrs, m.jxbrs, domRef, domRatio && domRatio[1]),
             sxbj: String(m.sxbj || ''),
             is_preset: String(m.zixf || '') === '0' || String(m.sxbj || '') === '1',
             status_label: String(m.zixf || '') === '0' ? '系统调整/预置' : (String(m.sxbj || '') === '1' ? '已选上' : '待筛选'),
             isktk: String(m.isktk || '1'),
             cxbj: String(m.cxbj || '0'),
+            xxkbj: String(m.xxkbj || '0'),
             kklxdm: String(m.kklxdm || ''),
             xkkz_id: String(m.xkkz_id || val('xkkz_id')),
             jxbzls: parseInt(m.jxbzls || '1', 10) || 1
@@ -618,15 +726,22 @@ class ShuPortalBridge:
         res = self._run_async_job(body_js, timeout_sec=20.0)
         return list(res.get("selected") or [])
 
+    def fetch_course_classes_by_code(self, kch_id: str) -> dict[str, dict[str, Any]]:
+        """Query all teaching classes for an exact course code, keyed by jxb_id."""
+        if not kch_id:
+            return {}
+        res = self.search_courses(kch_id, max_courses=1, exact_course=kch_id)
+        return {
+            str(cls["jxb_id"]): cls
+            for cls in (res.get("classes") or [])
+            if isinstance(cls, dict) and cls.get("jxb_id")
+        }
+
     def resolve_fresh_do_jxb_id(self, kch_id: str, jxb_id: str) -> dict[str, Any]:
         """Refresh the enrollment identifier by expanding only the exact course code."""
         if not kch_id or not jxb_id:
             return {}
-        res = self.search_courses(kch_id, max_courses=1, exact_course=kch_id)
-        for cls in res.get("classes") or []:
-            if cls.get("jxb_id") == jxb_id:
-                return cls
-        return {}
+        return self.fetch_course_classes_by_code(kch_id).get(jxb_id, {})
 
     def drop_course(self, kch_id: str, do_jxb_id: str) -> dict[str, Any]:
         """Drop one enrolled teaching class via SHU's tuikBcZzxkYzb endpoint."""

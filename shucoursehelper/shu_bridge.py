@@ -348,6 +348,8 @@ class ShuPortalBridge:
         schedule_filter: dict[str, int | bool] | None = None,
         search_offset: int = 1,
         exact_course: str = "",
+        timeout_sec: float = 20.0,
+        request_timeout_sec: float = 14.0,
     ) -> dict[str, Any]:
         """Search live courses and fetch matching teaching classes in the WebView."""
         body_js = f"""
@@ -537,6 +539,9 @@ class ShuPortalBridge:
             const m = metaByJxb.get(classId) || {{}};
             const schedule = cleanHtml(d.sksj) || cleanHtml(m.sksj);
             if (!matchesSchedule(schedule)) continue;
+            const capacity = posInt(d.jxbrl, m.jxbrl, d.zrl, m.zrl, d.rl, m.rl, d.jxbzrl, m.jxbzrl);
+            const ref_enrolled = nonNegInt(d.yxzrs, d.jxbrs, m.yxzrs, m.jxbrs);
+            if (scheduleFilter && scheduleFilter.hide_full && capacity > 0 && ref_enrolled >= capacity) continue;
             // Parse jsxx like "10012632/朱亭锦/讲师"
             let teacher_id = '', teacher = '', teacher_title = '';
             if (d.jsxx) {{
@@ -563,8 +568,8 @@ class ShuPortalBridge:
               college: d.kkxymc || m.kkxymc || '',
               remark: cleanHtml(d.xkbz) || cleanHtml(m.xkbz),
               teaching_mode: d.jxms || m.jxms || '',
-              capacity: posInt(d.jxbrl, m.jxbrl, d.zrl, m.zrl, d.rl, m.rl, d.jxbzrl, m.jxbzrl),
-              ref_enrolled: nonNegInt(d.yxzrs, d.jxbrs, m.yxzrs, m.jxbrs),
+              capacity,
+              ref_enrolled,
               kklxdm: d.kklxdm || m.kklxdm || cm.kklxdm || val('kklxdm'),
               xkkz_id: xkkz_id,
               cxbj: d.cxbj || cm.cxbj || '0',
@@ -625,9 +630,18 @@ class ShuPortalBridge:
         }}
         return {{ courses, classes: allClasses, next_offset: nextOffset, warning }};
         """
-        return self._run_async_job(body_js, timeout_sec=20.0, request_timeout_sec=14.0)
+        return self._run_async_job(
+            body_js,
+            timeout_sec=max(1.5, float(timeout_sec)),
+            request_timeout_sec=max(1.0, float(request_timeout_sec)),
+        )
 
-    def fetch_selected_courses(self) -> list[dict[str, Any]]:
+    def fetch_selected_courses(
+        self,
+        *,
+        timeout_sec: float = 20.0,
+        request_timeout_sec: float = 14.0,
+    ) -> list[dict[str, Any]]:
         """Fetch live currently selected courses directly from SHU ChoosedDisplay API."""
         body_js = r"""
         const val = (id) => ((document.getElementById(id) || {}).value || '');
@@ -653,6 +667,8 @@ class ShuPortalBridge:
         const resp = await fetch('/jwglxt/xsxk/zzxkyzb_cxZzxkYzbChoosedDisplay.html?gnmkdm=' + encodeURIComponent(gnmkdm), {
           method: 'POST',
           credentials: 'same-origin',
+          cache: 'no-store',
+          signal: requestSignal,
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
             'X-Requested-With': 'XMLHttpRequest'
@@ -660,8 +676,21 @@ class ShuPortalBridge:
           body: params.toString()
         });
         if (!resp.ok) throw new Error('已选课表查询失败 HTTP ' + resp.status);
-        const data = await resp.json();
-        if (!Array.isArray(data)) return { selected: [] };
+        const rawText = (await resp.text()).trim();
+        if ((resp.redirected && /login|newsso|cas|auth/i.test(resp.url || ''))
+            || /统一身份认证|id=["']loginForm["']|newsso\.shu\.edu\.cn/i.test(rawText)) {
+          throw new Error('教务登录状态已失效，请返回教务页确认');
+        }
+        let data;
+        try {
+          data = JSON.parse(rawText);
+        } catch (err) {
+          throw new Error('已选课表返回非 JSON 数据（教务可能高并发拥堵或登录失效）');
+        }
+        if (!Array.isArray(data)) {
+          const detail = data && typeof data === 'object' ? (data.msg || data.message || data.error || '') : '';
+          throw new Error(detail ? ('已选课表接口返回异常：' + detail) : '已选课表返回格式异常（非数组），拒绝按空课表处理');
+        }
 
         const cleanHtml = (s) => String(s || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').trim();
         const posInt = (...vals) => {
@@ -723,14 +752,30 @@ class ShuPortalBridge:
         });
         return { selected };
         """
-        res = self._run_async_job(body_js, timeout_sec=20.0)
+        res = self._run_async_job(
+            body_js,
+            timeout_sec=max(1.5, float(timeout_sec)),
+            request_timeout_sec=max(1.0, float(request_timeout_sec)),
+        )
         return list(res.get("selected") or [])
 
-    def fetch_course_classes_by_code(self, kch_id: str) -> dict[str, dict[str, Any]]:
+    def fetch_course_classes_by_code(
+        self,
+        kch_id: str,
+        *,
+        timeout_sec: float = 20.0,
+        request_timeout_sec: float = 14.0,
+    ) -> dict[str, dict[str, Any]]:
         """Query all teaching classes for an exact course code, keyed by jxb_id."""
         if not kch_id:
             return {}
-        res = self.search_courses(kch_id, max_courses=1, exact_course=kch_id)
+        res = self.search_courses(
+            kch_id,
+            max_courses=1,
+            exact_course=kch_id,
+            timeout_sec=timeout_sec,
+            request_timeout_sec=request_timeout_sec,
+        )
         return {
             str(cls["jxb_id"]): cls
             for cls in (res.get("classes") or [])
@@ -855,3 +900,565 @@ class ShuPortalBridge:
         return {{ ok: false, transient, flag, msg: msg || ('选课未成功 (flag=' + flag + ')') }};
         """
         return self._run_async_job(body_js, timeout_sec=20.0)
+
+    def probe_portal_clock(self) -> dict[str, Any]:
+        """Lightweight same-origin probe to keep session alive and read server Date header."""
+        body_js = r"""
+        const t0 = Date.now();
+        const url = location.pathname + (location.search || '');
+        const resp = await fetch(url || '/jwglxt/', {
+          method: 'HEAD',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: requestSignal
+        });
+        const t1 = Date.now();
+        const dateHeader = resp.headers && resp.headers.get ? (resp.headers.get('Date') || '') : '';
+        const serverMs = dateHeader ? Date.parse(dateHeader) : NaN;
+        const localMidMs = Math.round((t0 + t1) / 2);
+        const offsetMs = Number.isFinite(serverMs) ? (serverMs - localMidMs) : null;
+        return {
+          ok: resp.ok,
+          status: resp.status,
+          rtt_ms: Math.max(0, t1 - t0),
+          server_date: dateHeader,
+          offset_ms: offsetMs,
+          redirected: Boolean(resp.redirected),
+          url: resp.url || ''
+        };
+        """
+        return self._run_async_job(body_js, timeout_sec=6.0, request_timeout_sec=4.5)
+
+    def execute_round2_grab_wave(
+        self,
+        *,
+        drops: list[dict[str, Any]],
+        enrolls: list[dict[str, Any]],
+        request_timeout_ms: int = 5000,
+        stagger_ms: int = 40,
+        max_concurrency: int = 4,
+        wave_budget_ms: int = 0,
+        straggler_grace_ms: int = 800,
+    ) -> dict[str, Any]:
+        """
+        Execute one high-performance, high-availability Round 2 grab wave inside the WebView.
+        - Runs ready drops and unblocked enrolls concurrently with bounded concurrency & stagger.
+        - Prioritizes newly unblocked chained enrolls ahead of normal queued operations.
+        - Respects remaining wave time budget (`wave_budget_ms`) and flushes fast completed
+          results early when a single straggler hangs beyond `straggler_grace_ms`.
+        - Parses `Retry-After` on 429/503 and classifies 404, 5xx, timeouts, HTML busy pages,
+          not-open-yet, stale tokens, and full classes safely.
+        """
+        timeout_ms = max(500, min(15000, int(request_timeout_ms or 5000)))
+        budget_ms = max(0, int(wave_budget_ms or 0))
+        if budget_ms > 0:
+            timeout_ms = min(timeout_ms, max(500, budget_ms))
+        stagger = max(0, min(500, int(stagger_ms or 0)))
+        concurrency = max(1, min(8, int(max_concurrency or 4)))
+        grace_ms = max(0, min(5000, int(straggler_grace_ms or 0)))
+        if budget_ms > 0:
+            outer_timeout_sec = max(2.0, (budget_ms / 1000.0) + 1.5)
+        else:
+            outer_timeout_sec = max(4.0, (timeout_ms / 1000.0) * 2.5 + 2.5)
+
+        body_js = f"""
+        const val = (id) => ((document.getElementById(id) || {{}}).value || '');
+        const xnm = val('xkxnm');
+        const xqm = val('xkxqm');
+        const gnmkdm = new URLSearchParams(location.search).get('gnmkdm') || val('gnmkdmKey') || 'N253512';
+        if (!xnm || !xqm) throw new Error('请先在教务页进入“本研一体化选课”页面');
+
+        const dropsInput = {json.dumps(drops, ensure_ascii=False)};
+        const enrollsInput = {json.dumps(enrolls, ensure_ascii=False)};
+        const reqTimeoutMs = {timeout_ms};
+        const waveBudgetMs = {budget_ms};
+        const staggerMs = {stagger};
+        const maxConc = {concurrency};
+        const stragglerGraceMs = {grace_ms};
+        const waveStart = performance.now();
+        const waveDeadline = waveBudgetMs > 0 ? (waveStart + waveBudgetMs) : Infinity;
+        let latestServerDate = '';
+
+        const rlkz = val('rlkz');
+        const cdrlkz = val('cdrlkz');
+        const rlzlkz = val('rlzlkz');
+        const sxbj = (rlkz === '1' || cdrlkz === '1' || rlzlkz === '1') ? '1' : '0';
+        const domXkkz = val('xkkz_id');
+        const domKklxdm = val('kklxdm');
+        const domNjdm = val('njdm_id');
+        const domZyh = val('zyh_id');
+        const domRwlx = val('rwlx');
+        const domXklc = val('xklc');
+        const domTxbsfrl = val('txbsfrl') || '0';
+
+        function isLoginResponse(resp, text) {{
+          if (resp && resp.redirected && /login|newsso|cas|auth/i.test(resp.url || '')) return true;
+          return /统一身份认证|id=["']loginForm["']|newsso\\.shu\\.edu\\.cn/i.test(text || '');
+        }}
+
+        function parseRetryAfterMs(resp) {{
+          const raw = resp && resp.headers && resp.headers.get ? String(resp.headers.get('Retry-After') || '').trim() : '';
+          if (!raw) return 0;
+          if (/^\\d+(?:\\.\\d+)?$/.test(raw)) {{
+            return Math.max(0, Math.min(60000, Math.round(parseFloat(raw) * 1000)));
+          }}
+          const parsed = Date.parse(raw);
+          if (Number.isFinite(parsed)) {{
+            return Math.max(0, Math.min(60000, parsed - Date.now()));
+          }}
+          return 0;
+        }}
+
+        function classifyHttpFailure(status, resp, text, elapsedMs) {{
+          const retryAfterMs = parseRetryAfterMs(resp);
+          if (status === 404) {{
+            return {{
+              ok: false, retryable: true, congestion: true, is_404: true, status: 404,
+              code: '404', msg: '教务返回 404（系统可能尚未开放或高并发节点异常）', elapsed_ms: elapsedMs
+            }};
+          }}
+          if (status === 429) {{
+            return {{
+              ok: false, retryable: true, congestion: true, rate_limited: true, status: 429,
+              retry_after_ms: retryAfterMs,
+              code: '429',
+              msg: retryAfterMs > 0
+                ? ('教务限流（HTTP 429，Retry-After ' + (retryAfterMs / 1000).toFixed(1) + 's）')
+                : '教务限流（HTTP 429），正在自动退避重试',
+              elapsed_ms: elapsedMs
+            }};
+          }}
+          if (status === 401 || status === 403) {{
+            const authExpired = isLoginResponse(resp, text);
+            return {{
+              ok: false, retryable: true, congestion: !authExpired, auth_expired: authExpired, status,
+              code: String(status),
+              msg: authExpired ? '教务登录态疑似失效（HTTP ' + status + '）' : '教务网关限流/拒绝（HTTP ' + status + '），继续重试',
+              elapsed_ms: elapsedMs
+            }};
+          }}
+          if (status === 408 || status >= 500) {{
+            return {{
+              ok: false, retryable: true, congestion: true, status,
+              retry_after_ms: retryAfterMs,
+              code: String(status), msg: '教务高并发拥堵（HTTP ' + status + '）', elapsed_ms: elapsedMs
+            }};
+          }}
+          return {{
+            ok: false, retryable: true, congestion: true, status,
+            code: String(status), msg: 'HTTP ' + status, elapsed_ms: elapsedMs
+          }};
+        }}
+
+        const inFlightControllers = new Set();
+        let stragglerTimer;
+        let hasDefinitiveResult = false;
+        let pendingChainWaiters = 0;
+
+        function maybeArmStragglerCutoff() {{
+          if (!stragglerGraceMs || !hasDefinitiveResult || stragglerTimer !== undefined) return;
+          if (queue.length > 0 || pendingChainWaiters > 0 || inFlightControllers.size === 0) return;
+          stragglerTimer = setTimeout(() => {{
+            stragglerTimer = undefined;
+            if (queue.length === 0 && pendingChainWaiters === 0 && inFlightControllers.size > 0) {{
+              for (const entry of inFlightControllers) {{
+                entry.stragglerCut = true;
+                try {{ entry.controller.abort(); }} catch (_e) {{}}
+              }}
+            }}
+          }}, stragglerGraceMs);
+        }}
+
+        function clearStragglerTimer() {{
+          if (stragglerTimer !== undefined) {{
+            clearTimeout(stragglerTimer);
+            stragglerTimer = undefined;
+          }}
+        }}
+
+        function recordSettledOutcome(out) {{
+          if (out && (out.ok || out.full || out.permanent)) {{
+            hasDefinitiveResult = true;
+          }}
+          maybeArmStragglerCutoff();
+        }}
+
+        async function fetchWithTimeout(url, bodyStr) {{
+          const remainingWave = Number.isFinite(waveDeadline) ? Math.floor(waveDeadline - performance.now()) : reqTimeoutMs;
+          if (remainingWave < 150) {{
+            return {{ error: new Error('wave budget exhausted'), timedOut: true, budgetExceeded: true, elapsedMs: 0 }};
+          }}
+          const effectiveTimeout = Math.max(150, Math.min(reqTimeoutMs, remainingWave));
+          let timer;
+          let signal;
+          const controller = typeof AbortController === 'function' ? new AbortController() : null;
+          const entry = controller ? {{ controller, stragglerCut: false }} : null;
+          if (controller) {{
+            inFlightControllers.add(entry);
+            timer = setTimeout(() => controller.abort(), effectiveTimeout);
+            signal = controller.signal;
+          }} else if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {{
+            signal = AbortSignal.timeout(effectiveTimeout);
+          }}
+          const t0 = performance.now();
+          try {{
+            const resp = await fetch(url, {{
+              method: 'POST',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              signal,
+              headers: {{
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                'X-Requested-With': 'XMLHttpRequest'
+              }},
+              body: bodyStr
+            }});
+            const dateHdr = resp.headers && resp.headers.get ? (resp.headers.get('Date') || '') : '';
+            if (dateHdr) latestServerDate = dateHdr;
+            const rawText = (await resp.text()).trim();
+            return {{ resp, rawText, elapsedMs: Math.round(performance.now() - t0) }};
+          }} catch (err) {{
+            const elapsedMs = Math.round(performance.now() - t0);
+            const stragglerCut = Boolean(entry && entry.stragglerCut);
+            const timedOut = Boolean(stragglerCut || (controller && controller.signal.aborted) || err?.name === 'AbortError' || err?.name === 'TimeoutError');
+            return {{ error: err, timedOut, stragglerCut, elapsedMs }};
+          }} finally {{
+            if (timer !== undefined) clearTimeout(timer);
+            if (entry) inFlightControllers.delete(entry);
+          }}
+        }}
+
+        // Bounded-concurrency priority scheduler: newly unblocked chained enrolls jump ahead of normal queue.
+        let activeCount = 0;
+        let nextDispatchAt = 0;
+        const queue = [];
+
+        function drainQueue() {{
+          while (activeCount < maxConc && queue.length > 0) {{
+            const job = queue.shift();
+            activeCount++;
+            (async () => {{
+              try {{
+                if (staggerMs > 0 && job.priority < 10) {{
+                  const now = performance.now();
+                  const wait = nextDispatchAt - now;
+                  nextDispatchAt = Math.max(now, nextDispatchAt) + staggerMs;
+                  const maxWait = Number.isFinite(waveDeadline) ? Math.max(0, waveDeadline - now - 150) : wait;
+                  const actualWait = Math.min(wait, maxWait);
+                  if (actualWait > 0) await new Promise((r) => setTimeout(r, Math.ceil(actualWait)));
+                }}
+                const out = await job.fn();
+                recordSettledOutcome(out);
+                job.resolve(out);
+              }} catch (e) {{
+                job.reject(e);
+              }} finally {{
+                activeCount--;
+                drainQueue();
+                maybeArmStragglerCutoff();
+              }}
+            }})();
+          }}
+        }}
+
+        function enqueueJob(fn, priority = 0) {{
+          return new Promise((resolve, reject) => {{
+            const job = {{ fn, resolve, reject, priority }};
+            if (priority > 0) {{
+              let insertIdx = 0;
+              while (insertIdx < queue.length && queue[insertIdx].priority >= priority) insertIdx++;
+              queue.splice(insertIdx, 0, job);
+            }} else {{
+              queue.push(job);
+            }}
+          }});
+        }}
+
+        function schedule(fn, priority = 0) {{
+          const p = enqueueJob(fn, priority);
+          drainQueue();
+          return p;
+        }}
+
+        async function runDrop(d) {{
+          const params = new URLSearchParams({{
+            kch_id: d.kch_id || '',
+            jxb_ids: d.do_jxb_id || d.jxb_id || '',
+            xkxnm: xnm,
+            xkxqm: xqm,
+            txbsfrl: domTxbsfrl
+          }});
+          const res = await fetchWithTimeout(
+            '/jwglxt/xsxk/zzxkyzb_tuikBcZzxkYzb.html?gnmkdm=' + encodeURIComponent(gnmkdm),
+            params.toString()
+          );
+          if (res.error) {{
+            return {{
+              jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, congestion: true,
+              timed_out: res.timedOut, straggler_cut: Boolean(res.stragglerCut),
+              code: res.stragglerCut ? 'STRAGGLER' : (res.timedOut ? 'TIMEOUT' : 'NET'),
+              msg: res.stragglerCut
+                ? '退课响应较慢，先回传已完成结果并校对重试'
+                : (res.timedOut ? '退课请求超时（高并发拥堵）' : ('网络异常：' + (res.error?.message || String(res.error)))),
+              elapsed_ms: res.elapsedMs
+            }};
+          }}
+          const {{ resp, rawText, elapsedMs }} = res;
+          if (!resp.ok) {{
+            return Object.assign({{ jxb_id: d.jxb_id, kch_id: d.kch_id }}, classifyHttpFailure(resp.status, resp, rawText, elapsedMs));
+          }}
+          if (isLoginResponse(resp, rawText)) {{
+            return {{
+              jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, auth_expired: true,
+              code: 'AUTH', msg: '教务登录态疑似失效，请检查教务页', elapsed_ms: elapsedMs
+            }};
+          }}
+          if (!rawText || rawText[0] === '<' || /<html/i.test(rawText.slice(0, 200))) {{
+            const is404Html = /404|not found/i.test(rawText.slice(0, 400));
+            return {{
+              jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, congestion: true, is_404: is404Html,
+              code: is404Html ? '404_HTML' : 'HTML',
+              msg: is404Html ? '教务返回 404 页面，自动重试中' : '教务返回异常 HTML 页面（高并发拥堵），自动重试中',
+              elapsed_ms: elapsedMs
+            }};
+          }}
+          let data = rawText;
+          try {{ data = JSON.parse(rawText); }} catch (e) {{}}
+          const code = String(data).trim();
+          if (code === '1') {{
+            return {{ jxb_id: d.jxb_id, kch_id: d.kch_id, ok: true, retryable: false, code: '1', msg: '退课成功', elapsed_ms: elapsedMs }};
+          }}
+          if (code === '2' || code === '3') {{
+            return {{
+              jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, congestion: true, code,
+              msg: code === '2' ? '服务器繁忙' : '服务器未知异常', elapsed_ms: elapsedMs
+            }};
+          }}
+          if (code === '4' || code === '5') {{
+            return {{
+              jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, needs_refresh: true, code,
+              msg: code === '5' ? '页面校验超时，自动刷新重试' : '访问校验未通过，自动刷新重试', elapsed_ms: elapsedMs
+            }};
+          }}
+          if (/未选|不存在|已退/.test(code)) {{
+            return {{ jxb_id: d.jxb_id, kch_id: d.kch_id, ok: true, retryable: false, code: 'ALREADY_DROPPED', msg: '该课程已不在已选列表', elapsed_ms: elapsedMs }};
+          }}
+          if (/未到|尚未|未开放|不在.*选课时间|选课未开始/.test(code)) {{
+            return {{ jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, not_open_yet: true, code: 'NOT_OPEN', msg: code.slice(0, 120), elapsed_ms: elapsedMs }};
+          }}
+          if (/不可退|禁止退|不允许退/.test(code)) {{
+            return {{ jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: false, permanent: true, code: 'FORBIDDEN', msg: code.slice(0, 120), elapsed_ms: elapsedMs }};
+          }}
+          return {{
+            jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, congestion: true,
+            code: code.slice(0, 32), msg: code.slice(0, 120) || '退课返回未知响应', elapsed_ms: elapsedMs
+          }};
+        }}
+
+        async function runEnroll(e) {{
+          const params = new URLSearchParams({{
+            jxb_ids: e.do_jxb_id || e.jxb_id || '',
+            kch_id: e.kch_id || '',
+            kcmc: e.kcmc || '',
+            rwlx: domRwlx,
+            rlkz: rlkz,
+            cdrlkz: cdrlkz,
+            rlzlkz: rlzlkz,
+            sxbj: sxbj,
+            xxkbj: e.xxkbj || '0',
+            qz: '0',
+            cxbj: e.cxbj || '0',
+            xkkz_id: e.fresh_xkkz_id || domXkkz || e.xkkz_id || '',
+            njdm_id: domNjdm,
+            zyh_id: domZyh,
+            kklxdm: e.kklxdm || domKklxdm || '',
+            xklc: domXklc,
+            xkxnm: xnm,
+            xkxqm: xqm,
+            jcxx_id: ''
+          }});
+          const res = await fetchWithTimeout(
+            '/jwglxt/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html?gnmkdm=' + encodeURIComponent(gnmkdm),
+            params.toString()
+          );
+          if (res.error) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, congestion: true,
+              timed_out: res.timedOut, straggler_cut: Boolean(res.stragglerCut),
+              flag: res.stragglerCut ? 'STRAGGLER' : (res.timedOut ? 'TIMEOUT' : 'NET'),
+              msg: res.stragglerCut
+                ? '选课响应较慢，先回传已完成结果并校对重试'
+                : (res.timedOut ? '选课请求超时（高并发拥堵）' : ('网络异常：' + (res.error?.message || String(res.error)))),
+              elapsed_ms: res.elapsedMs
+            }};
+          }}
+          const {{ resp, rawText, elapsedMs }} = res;
+          if (!resp.ok) {{
+            return Object.assign({{ jxb_id: e.jxb_id, kch_id: e.kch_id }}, classifyHttpFailure(resp.status, resp, rawText, elapsedMs));
+          }}
+          if (isLoginResponse(resp, rawText)) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, auth_expired: true,
+              flag: 'AUTH', msg: '教务登录态疑似失效，请检查教务页', elapsed_ms: elapsedMs
+            }};
+          }}
+          if (!rawText || rawText[0] === '<' || /<html/i.test(rawText.slice(0, 200))) {{
+            const is404Html = /404|not found/i.test(rawText.slice(0, 400));
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, congestion: true, is_404: is404Html,
+              flag: is404Html ? '404_HTML' : 'HTML',
+              msg: is404Html ? '教务返回 404 页面，自动重试中' : '教务返回异常 HTML 页面（高并发拥堵），自动重试中',
+              elapsed_ms: elapsedMs
+            }};
+          }}
+          let data;
+          try {{
+            data = JSON.parse(rawText);
+          }} catch (err) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, congestion: true,
+              flag: 'BAD_JSON', msg: '教务返回非 JSON 响应（高并发拥堵），自动重试中', elapsed_ms: elapsedMs
+            }};
+          }}
+          const flag = String((data && data.flag) != null ? data.flag : '');
+          const msg = String((data && data.msg) || '').trim();
+          if (flag === '1' || flag === '6' || flag === '3') {{
+            return {{ jxb_id: e.jxb_id, kch_id: e.kch_id, ok: true, retryable: false, flag, msg: msg || '选课成功', elapsed_ms: elapsedMs }};
+          }}
+          if (/已选|不可重复|重复选课/.test(msg)) {{
+            return {{ jxb_id: e.jxb_id, kch_id: e.kch_id, ok: true, retryable: false, flag: flag || 'ALREADY', msg, elapsed_ms: elapsedMs }};
+          }}
+          if (flag === '-1' || /无余量|已满|人数已满|超过容量|名额已满/.test(msg)) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: false, full: true, flag: flag || '-1',
+              msg: msg ? ('已无余量：' + msg) : '该教学班已无余量', elapsed_ms: elapsedMs
+            }};
+          }}
+          if (/未到|尚未开始|未开放|不在.*选课时间|选课未开始/.test(msg)) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, not_open_yet: true,
+              flag, msg: msg || '选课尚未开放', elapsed_ms: elapsedMs
+            }};
+          }}
+          if (/学分|上限|超出.*学分/.test(msg)) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, credit_limit: true,
+              flag, msg, elapsed_ms: elapsedMs
+            }};
+          }}
+          if (flag === '2' || /时间冲突|上课时间冲突/.test(msg)) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, conflict: true,
+              flag: flag || '2', msg: '上课时间冲突：' + msg, elapsed_ms: elapsedMs
+            }};
+          }}
+          if (/校验|非法|失效|教学班.*不存在|参数/.test(msg)) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, needs_refresh: true,
+              flag, msg, elapsed_ms: elapsedMs
+            }};
+          }}
+          if (/繁忙|超时|拥堵|稍后|重试|并发|锁定|排队|异常|404/.test(msg)) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, congestion: true,
+              flag, msg, elapsed_ms: elapsedMs
+            }};
+          }}
+          if (/不符合|不满足|限制|先修|面向|年级|专业|校区|禁选/.test(msg)) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: false, permanent: true,
+              flag, msg, elapsed_ms: elapsedMs
+            }};
+          }}
+          return {{
+            jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, congestion: true,
+            flag, msg: msg || ('选课未成功 (flag=' + flag + ')'), elapsed_ms: elapsedMs
+          }};
+        }}
+
+        // Launch drops ahead of unblocked enrolls (priority 1 vs 0), and place newly unblocked
+        // chained enrolls at priority 10 so they grab the freed slot BEFORE tail items!
+        const dropIdSet = new Set(dropsInput.map((d) => d.jxb_id));
+        const dependentsByDrop = new Map();
+        const enrollPromises = new Array(enrollsInput.length);
+        const dropPromises = new Map();
+
+        for (const d of dropsInput) {{
+          dropPromises.set(d.jxb_id, enqueueJob(async () => {{
+            const out = await runDrop(d);
+            const deps = dependentsByDrop.get(d.jxb_id) || [];
+            for (const tracker of deps) {{
+              if (tracker.settled) continue;
+              if (!out || !out.ok) {{
+                tracker.failed = true;
+                tracker.settled = true;
+                pendingChainWaiters--;
+                tracker.resolve({{
+                  jxb_id: tracker.enroll.jxb_id, kch_id: tracker.enroll.kch_id, ok: false, retryable: true,
+                  skipped_waiting_drop: true, msg: '等待前置退课完成后立即选入', elapsed_ms: 0
+                }});
+              }} else {{
+                tracker.remaining--;
+                if (tracker.remaining === 0) {{
+                  tracker.settled = true;
+                  pendingChainWaiters--;
+                  // Synchronously place at front of queue BEFORE finally -> drainQueue() runs!
+                  enqueueJob(() => runEnroll(tracker.enroll), 10).then(tracker.resolve, tracker.reject);
+                }}
+              }}
+            }}
+            return out;
+          }}, 1));
+        }}
+
+        for (let idx = 0; idx < enrollsInput.length; idx++) {{
+          const e = enrollsInput[idx];
+          const blockers = Array.isArray(e.blocked_by) ? e.blocked_by : [];
+          if (!blockers.length) {{
+            enrollPromises[idx] = enqueueJob(() => runEnroll(e), 0);
+            continue;
+          }}
+          if (!blockers.every((id) => dropIdSet.has(id))) {{
+            enrollPromises[idx] = Promise.resolve({{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true,
+              skipped_waiting_drop: true, msg: '等待冲突课程退选完成', elapsed_ms: 0
+            }});
+            continue;
+          }}
+          pendingChainWaiters++;
+          let resolveEnroll;
+          let rejectEnroll;
+          enrollPromises[idx] = new Promise((res, rej) => {{ resolveEnroll = res; rejectEnroll = rej; }});
+          const tracker = {{
+            enroll: e,
+            remaining: blockers.length,
+            failed: false,
+            settled: false,
+            resolve: resolveEnroll,
+            reject: rejectEnroll
+          }};
+          for (const bId of blockers) {{
+            if (!dependentsByDrop.has(bId)) dependentsByDrop.set(bId, []);
+            dependentsByDrop.get(bId).push(tracker);
+          }}
+        }}
+
+        // Kick off initial wave dispatch
+        drainQueue();
+
+        try {{
+          const [drop_results, enroll_results] = await Promise.all([
+            Promise.all(dropsInput.map((d) => dropPromises.get(d.jxb_id))),
+            Promise.all(enrollPromises)
+          ]);
+          return {{
+            drop_results,
+            enroll_results,
+            wave_elapsed_ms: Math.round(performance.now() - waveStart),
+            server_date: latestServerDate
+          }};
+        }} finally {{
+          clearStragglerTimer();
+        }}
+        """
+        return self._run_async_job(body_js, timeout_sec=outer_timeout_sec)

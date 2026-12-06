@@ -24,6 +24,23 @@ class ArrangementStrategy(str, Enum):
     BALANCED = "balanced"
     JOINT_PROBABILITY = "joint_probability"
     STABLE_COURSES = "stable_courses"
+    COURSE_COUNT = "course_count"
+
+
+def _round2_default_probability(course: CourseClass) -> ProbabilityResult:
+    return ProbabilityResult(
+        p=1.0,
+        p_raw=None,
+        remaining_for_plan=course.remaining_seats,
+        total_quota=max(0, int(course.capacity or 0)),
+        senior_count=None,
+        preset_count=None,
+        plan_count=None,
+        has_breakdown=True,
+        formula_text="二轮选课不计算概率（默认 100%）",
+        note="",
+        tier=course.probability_tier,
+    )
 
 
 @dataclass
@@ -163,11 +180,17 @@ def generate_arrangements(
         return []
 
     n = len(courses)
+    count_only = strategy == ArrangementStrategy.COURSE_COUNT
     slots_by_idx: list[list[TimeSlot]] = [parse_schedule(c.schedule_text) for c in courses]
-    probs_by_idx: list[ProbabilityResult] = [compute_course_probability(c) for c in courses]
-    eff_p: list[float] = [
-        p.p if p.p is not None else UNFETCHED_FALLBACK_P for p in probs_by_idx
+    probs_by_idx: list[ProbabilityResult] = [
+        _round2_default_probability(c) if count_only else compute_course_probability(c)
+        for c in courses
     ]
+    eff_p: list[float] = (
+        [1.0] * n
+        if count_only
+        else [p.p if p.p is not None else UNFETCHED_FALLBACK_P for p in probs_by_idx]
+    )
     desires: list[DesireLevel] = [c.normalized_desire() for c in courses]
     desire_ranks = [d.rank for d in desires]
     must_flags = [d == DesireLevel.MUST for d in desires]
@@ -184,7 +207,7 @@ def generate_arrangements(
 
     # Explore promising branches first because the search has a node budget.
     def search_priority(desire: int, probability: float) -> tuple[float, float]:
-        return (desire, probability) if balanced else (probability, desire)
+        return (desire, probability) if (balanced or count_only) else (probability, desire)
 
     for idxs in group_map.values():
         idxs.sort(key=lambda i: search_priority(desire_ranks[i], eff_p[i]), reverse=True)
@@ -207,8 +230,13 @@ def generate_arrangements(
                 conflict_mask[i] |= 1 << j
                 conflict_mask[j] |= 1 << i
 
-    # Only prune by MUST count when it's the primary ranking criterion.
-    search_must_flags = must_flags if balanced else [False] * n
+    # Prune by MUST count for balanced, or by total course count (all flags True) for Round 2.
+    if balanced:
+        search_must_flags = must_flags
+    elif count_only:
+        search_must_flags = [True] * n
+    else:
+        search_must_flags = [False] * n
     if _native_search is None:
         selections = _search_python(groups, conflict_mask, search_must_flags, max_results, max_search_nodes)
     else:
@@ -236,6 +264,14 @@ def generate_arrangements(
                 must_c += 1
                 must_p *= p
             norm_c += normal_flags[idx]
+        if count_only:
+            credits_sum = sum(float(courses[idx].credits or 0.0) for idx in selected)
+            return (
+                float(len(selected)),
+                float(must_c),
+                float(norm_c),
+                round(credits_sum, 4),
+            )
         avg_p = sum_p / len(selected) if selected else 0.0
         balanced_score = (
             float(must_c),

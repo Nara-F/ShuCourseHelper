@@ -50,11 +50,15 @@ def test_storage_and_round2_mode(tmp_path: Path):
     assert len(res["state"]["courses"]) == 6
     assert len(res["state"]["arrangements"]) > 0
 
-    # Switch to Round 2: arrangements must be omitted while courses remain intact
+    # Switch to Round 2: courses remain intact, full non-enrolled demo classes are skipped,
+    # and arrangements are sorted strictly by selectable course count descending (default 100%).
     r2 = api.set_mode("round2")
     assert r2["mode"] == "round2"
-    assert r2["arrangements"] == []
     assert len(r2["courses"]) == 6
+    assert r2["round2_skipped_full_count"] == 2
+    assert len(r2["arrangements"]) == 2
+    assert [a["total_count"] for a in r2["arrangements"]] == [3, 2]
+    assert all(a["joint_percent"] == 100.0 for a in r2["arrangements"])
 
 
 def test_arrangement_strategy_persists_and_survives_round2(tmp_path: Path):
@@ -75,7 +79,7 @@ def test_arrangement_strategy_persists_and_survives_round2(tmp_path: Path):
     reopened = HelperAPI(storage=CourseStorage(db))
     round2 = reopened.set_mode("round2")
     assert round2["arrangement_strategy"] == "stable_courses"
-    assert round2["arrangements"] == []
+    assert [a["total_count"] for a in round2["arrangements"]] == [3, 2]
     assert reopened.set_mode("round1")["arrangements"] == state["arrangements"]
 
 

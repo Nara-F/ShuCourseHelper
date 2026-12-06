@@ -403,3 +403,116 @@ def test_zero_capacity_renders_placeholder_without_slash_zero_and_preserves_save
     assert "实40/?" in out["ttHtml"]
     assert "容量待补全" in out["r2Html"]
     assert "超容" not in out["r2Html"]
+
+
+def test_round2_ui_hides_full_candidates_disables_full_checkbox_and_renders_grab_monitor(tmp_path: Path, node: str):
+    storage = CourseStorage(tmp_path / "r2_ui.sqlite3")
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="R2_ENROLLED",
+            kch_id="K_EN",
+            kcmc="已选课程",
+            jxbmc="已选课程-01",
+            schedule_text="星期一第1-2节{1-16周}",
+            capacity=60,
+            ref_enrolled=60,
+            is_enrolled=True,
+            source="page_scan",
+        )
+    )
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="R2_OPEN",
+            kch_id="K_OP",
+            kcmc="未满新课",
+            jxbmc="未满新课-01",
+            schedule_text="星期二第3-4节{1-16周}",
+            capacity=80,
+            ref_enrolled=70,
+            source="live_search",
+        )
+    )
+    api = HelperAPI(storage)
+    state = api.set_mode("round2")
+
+    candidates = [
+        {**_cand("C_FULL", "K_F", "星期三第5-6节{1-16周}"), "capacity": 50, "ref_enrolled": 50},
+        {**_cand("C_OPEN", "K_O", "星期四第5-6节{1-16周}"), "capacity": 50, "ref_enrolled": 42},
+        {**_cand("R2_ENROLLED", "K_EN", "星期一第1-2节{1-16周}"), "capacity": 60, "ref_enrolled": 60, "is_enrolled": True},
+    ]
+
+    r2_harness = _NODE_HARNESS.replace(
+        "process.stdout.write(JSON.stringify({",
+        r"""
+const hiddenStats = hooks.renderLiveSearchCandidates({ preserveSelection: false });
+const hiddenHtml = getEl('imp-live-results').innerHTML;
+getEl('imp-hide-full').checked = false;
+const shownStats = hooks.renderLiveSearchCandidates({ preserveSelection: false });
+const shownHtml = getEl('imp-live-results').innerHTML;
+hooks.renderGrabMonitor({
+  status: 'running',
+  arrangement_rank: 1,
+  health_state: 'outage_404',
+  in_probe_mode: true,
+  current_backoff_ms: 1200,
+  wave_count: 5,
+  total_requests: 9,
+  http_404_count: 4,
+  congestion_count: 4,
+  max_duration_sec: 300,
+  drops: [{ name: '旧课-01', kch_id: 'K_OLD', status: 'pending', attempts: 3, last_msg: 'HTTP 404', elapsed_ms: 40 }],
+  enrolls: [{ name: '未满新课-01', kch_id: 'K_OP', desire: 'must', status: 'done', attempts: 1, last_msg: '选课成功', elapsed_ms: 120 }],
+  rollbacks: [],
+  events: [{ ts: '13:00:01.000', level: 'warn', name: '第 5 轮', msg: '网站返回 404，已切入单探针轻负载探测', elapsed_ms: 0 }],
+});
+process.stdout.write(JSON.stringify({
+  hiddenStats,
+  hiddenHtml,
+  shownHtml,
+  arrHtml: getEl('arrangements-list').innerHTML,
+  ttHtml: getEl('timetable-grid').innerHTML,
+  grabBanner: getEl('grab-live-banner').innerHTML,
+  grabMetrics: getEl('grab-live-metrics').innerHTML,
+""",
+    )
+
+    completed = subprocess.run(
+        [node, "-e", r2_harness],
+        input=json.dumps(
+            {
+                "appJsPath": str(APP_JS),
+                "state": state,
+                "candidates": candidates,
+                "excludeEarly": False,
+                "reduceConflict": False,
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    out = json.loads(completed.stdout)
+
+    # Default hide-full in Round 2 hides C_FULL, keeps C_OPEN and already-enrolled R2_ENROLLED
+    assert out["hiddenStats"]["hiddenFullCount"] == 1
+    assert 'data-jxb="C_FULL"' not in out["hiddenHtml"]
+    assert 'data-jxb="C_OPEN"' in out["hiddenHtml"]
+    assert 'data-jxb="R2_ENROLLED"' in out["hiddenHtml"]
+    assert "剩余名额" in out["hiddenHtml"]
+    assert "选上概率" not in out["hiddenHtml"]
+
+    # When hide-full is unchecked, C_FULL is visible but its checkbox is disabled!
+    assert 'data-jxb="C_FULL"' in out["shownHtml"]
+    assert "已满 · 不可导入" in out["shownHtml"]
+    assert "disabled" in out["shownHtml"]
+
+    # Arrangements & timetable in Round 2 omit probability and show Round 2 grab action + seats
+    assert "联合概率" not in out["arrHtml"]
+    assert "定时抢课" in out["arrHtml"]
+    assert "可选 2 门" in out["arrHtml"]
+    assert "已选" in out["ttHtml"]
+
+    # Grab monitor shows 404 single-probe status & telemetry
+    assert "单探针抗压探测中" in out["grabBanner"]
+    assert "4 / 4" in out["grabMetrics"]

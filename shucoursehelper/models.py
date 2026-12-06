@@ -142,6 +142,25 @@ class CourseClass:
     updated_at: str = ""
     manual_preset: bool = False
     manual_senior: bool = False
+    is_enrolled: bool = False
+
+    @property
+    def current_enrolled(self) -> int:
+        if self.breakdown is not None:
+            return max(0, int(self.breakdown.total_real or 0))
+        return max(0, int(self.ref_enrolled or 0))
+
+    @property
+    def remaining_seats(self) -> int | None:
+        cap = int(self.capacity or 0)
+        if cap <= 0:
+            return None
+        return cap - self.current_enrolled
+
+    @property
+    def is_full(self) -> bool:
+        rem = self.remaining_seats
+        return rem is not None and rem <= 0
 
     @property
     def probability_tier(self) -> ProbabilityTier:
@@ -159,6 +178,9 @@ class CourseClass:
         d["desire"] = self.normalized_desire().value
         d["desire_label"] = self.normalized_desire().label_zh
         d["breakdown"] = self.breakdown.to_dict() if self.breakdown else None
+        d["current_enrolled"] = self.current_enrolled
+        d["remaining_seats"] = self.remaining_seats
+        d["is_full"] = self.is_full
         return d
 
     @classmethod
@@ -193,4 +215,5 @@ class CourseClass:
             updated_at=str(data.get("updated_at") or ""),
             manual_preset=data.get("manual_preset") is True,
             manual_senior=data.get("manual_senior") is True,
+            is_enrolled=bool(data.get("is_enrolled")),
         )

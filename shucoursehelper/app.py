@@ -45,7 +45,9 @@ def launch_app(db_path: Path | None = None, debug: bool = False) -> None:
         api.fetch_live_search_breakdowns,
         api.scan_portal_page,
         api.fetch_live_selected,
+        api.import_selected_courses,
         api.refresh_pool_breakdowns,
+        api.refresh_round2_seats,
         api.import_courses,
         api.update_desire,
         api.update_manual_preset,
@@ -55,6 +57,11 @@ def launch_app(db_path: Path | None = None, debug: bool = False) -> None:
         api.load_demo_data,
         api.preview_apply_arrangement,
         api.execute_apply_arrangement,
+        api.sync_portal_clock,
+        api.preview_round2_grab,
+        api.start_round2_grab,
+        api.cancel_round2_grab,
+        api.get_round2_grab_status,
     )
 
     def mount_portal() -> bool:

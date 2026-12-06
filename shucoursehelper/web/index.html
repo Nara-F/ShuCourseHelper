@@ -31,7 +31,7 @@
             <span id="portal-status-text">教务未登录</span>
           </button>
           <button type="button" id="btn-toggle-portal" class="btn btn-secondary"><span id="portal-action-label">进入教务</span><span class="button-symbol" aria-hidden="true">→</span></button>
-          <button id="btn-refresh-bd" class="btn btn-secondary" title="刷新已导入课程的实时人数明细"><span class="button-symbol" aria-hidden="true">↻</span>刷新明细</button>
+          <button id="btn-refresh-bd" class="btn btn-secondary" title="刷新已导入课程的实时人数明细"><span class="button-symbol" aria-hidden="true">↻</span><span id="btn-refresh-bd-label">刷新明细</span></button>
           <button id="btn-open-import" class="btn btn-primary"><span class="button-symbol" aria-hidden="true">+</span>导入课程</button>
         </div>
       </div>
@@ -41,7 +41,7 @@
       <div class="workspace-intro">
         <div>
           <h1>选课工作台</h1>
-          <p>预排每周课表，查看课程冲突与选课概率。</p>
+          <p id="workspace-subtitle">预排每周课表，查看课程冲突与选课概率。</p>
         </div>
         <dl class="summary-stats" aria-label="已导入课表统计">
           <div><dt>教学班</dt><dd id="stat-classes">0</dd></div>
@@ -49,6 +49,35 @@
           <div><dt>含时间重叠</dt><dd id="stat-conflicts">0</dd></div>
         </dl>
       </div>
+
+      <section id="round2-workflow-bar" class="round2-workflow-bar hidden" aria-label="二轮选课流程与定时抢课">
+        <div class="r2-flow-steps">
+          <div class="r2-step">
+            <span class="r2-step-num">1</span>
+            <div>
+              <div class="r2-step-title">导入全部已选课程</div>
+              <div id="r2-sync-status" class="muted">请先同步教务中当前已选的全部课程</div>
+            </div>
+            <button type="button" id="btn-r2-import-selected" class="btn btn-xs btn-secondary">一键导入已选</button>
+          </div>
+          <div class="r2-step">
+            <span class="r2-step-num">2</span>
+            <div>
+              <div class="r2-step-title">筛选未满候选课</div>
+              <div class="muted">搜索默认隐藏已满，仅允许导入未满教学班</div>
+            </div>
+            <button type="button" id="btn-r2-open-import" class="btn btn-xs btn-secondary">搜索未满课程</button>
+          </div>
+          <div class="r2-step r2-step-grab">
+            <span class="r2-step-num">3</span>
+            <div>
+              <div class="r2-step-title">定时高性能抢课</div>
+              <div id="r2-grab-bar-status" class="muted">选定方案与时间，支持 404 / 高并发自动抗压重试</div>
+            </div>
+            <button type="button" id="btn-r2-open-grab" class="btn btn-xs btn-primary">开始抢课</button>
+          </div>
+        </div>
+      </section>
 
       <div class="workspace">
         <section class="timetable-stage" aria-labelledby="timetable-title">
@@ -76,6 +105,7 @@
             <span><i class="swatch swatch-optional" aria-hidden="true"></i> 可灵活丢弃</span>
             <span><i class="swatch swatch-conflict" aria-hidden="true"></i> 时间重叠</span>
             <span><i class="swatch swatch-same-kch" aria-hidden="true"></i> 同课号</span>
+            <span class="round2-only-item hidden"><i class="swatch swatch-enrolled" aria-hidden="true"></i> 教务已选</span>
             <span class="diff-legend-item hidden"><i class="swatch swatch-diff-common" aria-hidden="true"></i> 各方案共有</span>
             <span class="diff-legend-item hidden"><i class="swatch swatch-diff-base" aria-hidden="true"></i> 基准方案独有</span>
             <span class="diff-legend-item hidden"><i class="swatch swatch-diff-alt" aria-hidden="true"></i> 对比方案新增/换班</span>
@@ -96,7 +126,7 @@
           </div>
           <div class="timetable-footer">
             <span class="scroll-hint">横向滚动查看完整课表</span>
-            <details class="probability-help">
+            <details id="probability-help" class="probability-help">
               <summary>选上概率怎么算？</summary>
               <p>培养方案：p =（总名额 − 高年级已选人数 − 预置已选人数）÷ 培养方案已选人数</p>
               <p>高年级：总名额扣除预置已选人数后，若剩余名额不少于高年级已选人数，则为 100%；否则用剩余名额除以高年级已选人数，最低为 0%。</p>
@@ -115,7 +145,7 @@
           </div>
           <div class="sidebar-tabs" id="sidebar-tabs" role="tablist" aria-label="选课方案与课程">
             <button id="tab-arrangements" class="tab-btn active" data-tab="arrangements" role="tab" aria-selected="true" aria-controls="pane-arrangements">排列建议 <span id="badge-arr-count" class="count-badge">0</span></button>
-            <button id="tab-round2" class="tab-btn hidden" data-tab="round2" role="tab" aria-selected="false" aria-controls="pane-round2" tabindex="-1">二轮概览</button>
+            <button id="tab-round2" class="tab-btn hidden" data-tab="round2" role="tab" aria-selected="false" aria-controls="pane-round2" tabindex="-1">余量概览</button>
             <button id="tab-pool" class="tab-btn" data-tab="pool" role="tab" aria-selected="false" aria-controls="pane-pool" tabindex="-1">已导入 <span id="badge-pool-count" class="count-badge">0</span></button>
           </div>
 
@@ -138,6 +168,10 @@
               </div>
               <p id="arrangement-strategy-hint" class="strategy-hint"></p>
             </fieldset>
+            <div id="round2-strategy-note" class="round2-banner hidden">
+              <strong>二轮推荐排序 · 可选课程数从高到低</strong>
+              <p id="round2-strategy-desc">已取消概率计算（默认 100%），仅保留按可选课程数由高到低排序。</p>
+            </div>
             <div id="arr-compare-bar" class="arr-compare-bar hidden" role="region" aria-label="多方案对比"></div>
             <div id="arrangements-list" class="card-list"></div>
           </div>
@@ -223,6 +257,10 @@
             </div>
             <p id="imp-search-time-hint" class="muted search-time-hint">可只按时间搜索。节次范围匹配有重叠的时段，连续节数按单次上课长度匹配；勾选「排除早八」或「减少冲突」会实时作用于搜索结果。</p>
             <div class="form-row search-options-row">
+              <label class="filter-chip hidden" id="imp-hide-full-wrap" for="imp-hide-full">
+                <input id="imp-hide-full" name="hide_full" type="checkbox" />
+                <span>隐藏已满课程</span>
+              </label>
               <label class="filter-chip" for="imp-exclude-early8">
                 <input id="imp-exclude-early8" name="exclude_early_morning" type="checkbox" />
                 <span>一键排除早八（1–2节）</span>
@@ -231,10 +269,10 @@
                 <input id="imp-reduce-conflict" name="reduce_conflicts" type="checkbox" />
                 <span>减少冲突（无冲突优先）</span>
               </label>
-              <label class="checkbox-inline" for="imp-fetch-bd">
+              <label class="checkbox-inline" id="imp-fetch-bd-wrap" for="imp-fetch-bd">
                 <input id="imp-fetch-bd" name="fetch_breakdowns" type="checkbox" /> 查询实时人数明细
               </label>
-              <label class="inline-field" for="imp-delay">
+              <label class="inline-field" id="imp-delay-wrap" for="imp-delay">
                 明细请求间隔（毫秒）
                 <input id="imp-delay" name="delay_ms" class="input input-sm" type="number" value="350" min="200" max="3000" step="50" disabled />
               </label>
@@ -262,7 +300,7 @@
       <!-- Subtab 2: Page Scan -->
       <div id="mtab-page-scan" class="mtab-pane" role="tabpanel" aria-labelledby="mtab-trigger-page-scan">
         <div class="form-row">
-          <label class="checkbox-inline">
+          <label class="checkbox-inline" id="scan-fetch-bd-wrap">
             <input id="scan-fetch-bd" type="checkbox" checked /> 同步爬取各班实时人数明细
           </label>
           <button id="btn-do-page-scan" class="btn btn-primary">扫描已展开的教学班</button>
@@ -296,9 +334,10 @@
             <textarea id="man-schedule" class="input" rows="2" placeholder="星期一第1-2节{1-16周}&#10;星期三第1-2节{1-8周}"></textarea>
           </label>
           <label>总名额（课容量）<input id="man-cap" class="input" type="number" value="100" /></label>
-          <label>预置已选人数<input id="man-preset" class="input" type="number" value="20" /></label>
-          <label>高年级已选人数<input id="man-senior" class="input" type="number" value="10" /></label>
-          <label>培养方案已选人数<input id="man-plan" class="input" type="number" value="50" /></label>
+          <label id="man-enrolled-wrap" class="hidden">当前已选人数<input id="man-enrolled" class="input" type="number" value="80" min="0" /></label>
+          <label class="round1-only-field">预置已选人数<input id="man-preset" class="input" type="number" value="20" /></label>
+          <label class="round1-only-field">高年级已选人数<input id="man-senior" class="input" type="number" value="10" /></label>
+          <label class="round1-only-field">培养方案已选人数<input id="man-plan" class="input" type="number" value="50" /></label>
           <label class="span-2">想要程度
             <select id="man-desire" class="select">
               <option value="must">特别想要</option>
@@ -306,7 +345,7 @@
               <option value="optional">可灵活丢弃</option>
             </select>
           </label>
-          <fieldset class="strategy-picker span-2">
+          <fieldset id="man-tier-fieldset" class="strategy-picker span-2">
             <legend>概率估算档位</legend>
             <div id="man-tier-options" class="strategy-options"></div>
           </fieldset>
@@ -371,6 +410,97 @@
       <div class="footer-actions">
         <button id="btn-diff-to-timetable" type="button" class="btn btn-secondary">在主课表中叠加上色预览</button>
         <button type="button" class="btn btn-primary" data-close="modal-arr-diff">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Modal: Round 2 High-Availability Timed Grab -->
+  <dialog id="modal-grab" class="modal modal-lg" aria-labelledby="grab-title" closedby="any">
+    <div class="modal-header">
+      <div>
+        <h1 id="grab-title">二轮定时抢课</h1>
+        <p id="grab-subtitle">选定目标方案与开抢时间，到点自动高并发退旧选新，抗长时间 404 与流量洪峰。</p>
+      </div>
+      <button class="icon-btn" data-close="modal-grab" aria-label="关闭二轮定时抢课">×</button>
+    </div>
+
+    <div class="modal-body">
+      <!-- Config section -->
+      <div id="grab-config-panel">
+        <div class="grab-config-grid">
+          <label class="grab-field">
+            <span>目标选课方案</span>
+            <div class="form-row">
+              <select id="grab-arr-select" class="select" style="flex:1"></select>
+              <button type="button" id="btn-grab-refresh-preview" class="btn btn-xs btn-secondary">刷新变更预览</button>
+            </div>
+          </label>
+
+          <label class="grab-field">
+            <span>预订开抢时间（精确到秒）</span>
+            <div class="form-row">
+              <input id="grab-target-time" class="input" type="datetime-local" step="1" style="flex:1" />
+              <button type="button" id="btn-grab-sync-clock" class="btn btn-xs btn-secondary">校准教务时间</button>
+            </div>
+            <div class="grab-quick-times">
+              <button type="button" class="btn btn-xs btn-ghost" data-grab-quick="portal-start" id="btn-grab-portal-start" disabled>填入本轮开始时间</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-grab-quick="next-hour">下一整点</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-grab-quick="plus-30s">+30 秒</button>
+              <span id="grab-clock-info" class="muted"></span>
+            </div>
+          </label>
+        </div>
+
+        <details class="grab-advanced">
+          <summary>高性能与高可用抗压设置（404 / 高并发 / 回滚策略）</summary>
+          <div class="grab-adv-grid">
+            <label>提前触发（毫秒）
+              <input id="grab-advance-ms" class="input" type="number" value="0" min="0" max="2000" step="50" />
+            </label>
+            <label>404/高并发持续重试上限（秒）
+              <input id="grab-duration-sec" class="input" type="number" value="300" min="15" max="1800" step="30" />
+            </label>
+            <label>波内最大并发数
+              <input id="grab-concurrency" class="input" type="number" value="4" min="1" max="6" />
+            </label>
+          </div>
+          <div class="grab-adv-checks">
+            <label class="checkbox-inline">
+              <input id="grab-drop-unmatched" type="checkbox" checked />
+              退选全部不在目标方案中的已选课程（取消勾选则仅退选时间冲突/同课号课程）
+            </label>
+            <label class="checkbox-inline">
+              <input id="grab-rollback" type="checkbox" checked />
+              对应新课已满导致选入失败时，自动尝试回滚选回已退的原课程
+            </label>
+          </div>
+        </details>
+
+        <div id="grab-preview-box" class="grab-preview-box">
+          <div class="empty-state">请选择目标选课方案以预览退选与选入计划。</div>
+        </div>
+      </div>
+
+      <!-- Live Execution Monitor -->
+      <div id="grab-monitor-panel" class="hidden">
+        <div id="grab-live-banner" class="grab-live-banner"></div>
+        <div id="grab-live-metrics" class="grab-live-metrics"></div>
+        <div id="grab-live-items" class="grab-live-items"></div>
+        <div class="grab-log-section">
+          <h2>实时执行日志</h2>
+          <div id="grab-live-logs" class="grab-live-logs" role="log" aria-live="polite"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-footer" id="grab-footer">
+      <span id="grab-footer-hint" class="muted">到点前 12 秒自动预热刷新教学班标识</span>
+      <div class="footer-actions">
+        <button type="button" id="btn-grab-back-config" class="btn btn-secondary hidden">返回重新配置</button>
+        <button type="button" class="btn btn-secondary" data-close="modal-grab" id="btn-grab-close">关闭</button>
+        <button type="button" id="btn-grab-now" class="btn btn-secondary">立即开抢</button>
+        <button type="button" id="btn-grab-start" class="btn btn-primary">启动定时抢课</button>
+        <button type="button" id="btn-grab-cancel" class="btn btn-danger hidden">停止抢课</button>
       </div>
     </div>
   </dialog>

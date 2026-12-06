@@ -11,6 +11,13 @@
     arrangements: [],
     arrangementStrategy: null,
     stableProbabilityPercent: null,
+    round2SelectedSyncedAt: '',
+    round2SelectedCount: 0,
+    round2SkippedFullCount: 0,
+    portalStatus: null,
+    grabStatus: null,
+    grabSelectedRank: null,
+    grabMonitorMode: false,
     previewRank: null, // null = show all pre-imported courses
     compareRanks: [], // ranks selected for multi-arrangement diff
     diffBaseRank: null,
@@ -25,6 +32,11 @@
     applying: false,
   };
   let requestedArrangementStrategy = null;
+  let grabPollTimer = null;
+  let grabCountdownTimer = null;
+  let grabPollSnapshotMs = 0;
+  let grabPollAtMono = 0;
+  let round2HideFullInitialized = false;
 
   // -------------------------
   // Bridge Helper
@@ -76,6 +88,56 @@
     return cap > 0 ? String(cap) : '?';
   }
 
+  function courseEnrolledCount(c) {
+    if (!c) return 0;
+    if (c.breakdown && c.breakdown.total_real != null) return Math.max(0, Number(c.breakdown.total_real) || 0);
+    return Math.max(0, Number(c.ref_enrolled) || 0);
+  }
+
+  function courseRemainingSeats(c) {
+    const cap = Number(c?.capacity || 0);
+    if (cap <= 0) return null;
+    return cap - courseEnrolledCount(c);
+  }
+
+  function isCourseFull(c) {
+    const rem = courseRemainingSeats(c);
+    return rem !== null && rem <= 0;
+  }
+
+  function seatBadgeMarkup(c, { showEnrolled = false } = {}) {
+    const parts = [];
+    if (showEnrolled && c?.is_enrolled) {
+      parts.push('<span class="mini-pill mini-enrolled" title="教务当前已选">已选</span>');
+    }
+    const rem = courseRemainingSeats(c);
+    if (rem === null) {
+      parts.push('<span class="mini-pill mini-p-na" title="课容量待补全">容量待补全</span>');
+    } else if (rem <= 0) {
+      parts.push(`<span class="mini-pill mini-conflict" title="当前已满">${rem < 0 ? `超容 ${Math.abs(rem)}` : '已满'}</span>`);
+    } else if (rem <= 3) {
+      parts.push(`<span class="mini-pill mini-p-mid" title="剩余名额紧张">余 ${rem}</span>`);
+    } else {
+      parts.push(`<span class="mini-pill mini-p-high" title="当前剩余名额">余 ${rem}</span>`);
+    }
+    return parts.join(' ');
+  }
+
+  function formatCountdownMs(ms) {
+    const clamped = Math.max(0, Math.floor(ms));
+    const totalSec = Math.floor(clamped / 1000);
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    const tenths = Math.floor((clamped % 1000) / 100);
+    const pad2 = (n) => String(n).padStart(2, '0');
+    return `${pad2(hrs)}:${pad2(mins)}:${pad2(secs)}.${tenths}`;
+  }
+
+  function isGrabActiveStatus(st) {
+    return Boolean(st && ['armed', 'prewarming', 'running', 'verifying', 'cancelling'].includes(st.status));
+  }
+
   function probabilityTierOptions(prefix, selected = 'plan') {
     return Object.entries(PROBABILITY_TIER_LABELS).map(([tier, label]) => `
       <div>
@@ -104,11 +166,26 @@
       .filter(Boolean);
     const prevDiffBase = appState.arrangements.find((arr) => arr.rank === appState.diffBaseRank);
 
+    const prevMode = appState.mode;
     appState.mode = st.mode || 'round1';
     appState.courses = st.courses || [];
     appState.arrangements = st.arrangements || [];
     appState.arrangementStrategy = st.arrangement_strategy;
     appState.stableProbabilityPercent = st.stable_probability_percent;
+    appState.round2SelectedSyncedAt = st.round2_selected_synced_at || '';
+    appState.round2SelectedCount = Number(st.round2_selected_count || 0);
+    appState.round2SkippedFullCount = Number(st.round2_skipped_full_count || 0);
+    if (st.grab_status) {
+      appState.grabStatus = st.grab_status;
+      grabPollSnapshotMs = Number(st.grab_status.remaining_ms || 0);
+      grabPollAtMono = Date.now();
+    }
+
+    if (appState.mode === 'round2' && (prevMode !== 'round2' || !round2HideFullInitialized)) {
+      const hideFullEl = document.getElementById('imp-hide-full');
+      if (hideFullEl) hideFullEl.checked = true;
+      round2HideFullInitialized = true;
+    }
 
     const findMatchingArrangement = (target) => {
       if (!target) return null;
@@ -117,35 +194,27 @@
         && arr.jxb_ids.every((id) => ids.has(id))) || null;
     };
 
-    if (appState.mode === 'round2') {
-      appState.previewRank = null;
-      appState.compareRanks = [];
-      appState.diffBaseRank = null;
+    if (preview) {
+      appState.previewRank = findMatchingArrangement(preview)?.rank ?? null;
+    }
+    if (prevCompared.length) {
+      const remapped = [];
+      for (const oldArr of prevCompared) {
+        const matched = findMatchingArrangement(oldArr);
+        if (matched && !remapped.includes(matched.rank)) remapped.push(matched.rank);
+      }
+      appState.compareRanks = remapped;
+      const matchedBase = findMatchingArrangement(prevDiffBase);
+      appState.diffBaseRank = matchedBase && remapped.includes(matchedBase.rank)
+        ? matchedBase.rank
+        : (remapped[0] ?? null);
+    }
+    if (appState.compareRanks.length < 2) {
       appState.diffPreviewActive = false;
-      if (appState.activeTab === 'arrangements') {
-        appState.activeTab = 'pool';
-      }
-      const diffModal = document.getElementById('modal-arr-diff');
-      if (diffModal?.open) diffModal.close();
-    } else {
-      if (preview) {
-        appState.previewRank = findMatchingArrangement(preview)?.rank ?? null;
-      }
-      if (prevCompared.length) {
-        const remapped = [];
-        for (const oldArr of prevCompared) {
-          const matched = findMatchingArrangement(oldArr);
-          if (matched && !remapped.includes(matched.rank)) remapped.push(matched.rank);
-        }
-        appState.compareRanks = remapped;
-        const matchedBase = findMatchingArrangement(prevDiffBase);
-        appState.diffBaseRank = matchedBase && remapped.includes(matchedBase.rank)
-          ? matchedBase.rank
-          : (remapped[0] ?? null);
-      }
-      if (appState.compareRanks.length < 2) {
-        appState.diffPreviewActive = false;
-      }
+    }
+
+    if (isGrabActiveStatus(appState.grabStatus)) {
+      startGrabPolling();
     }
 
     renderModeUI();
@@ -159,6 +228,58 @@
     }
   }
 
+  function renderRound2WorkflowBar() {
+    const syncEl = document.getElementById('r2-sync-status');
+    const grabStatusEl = document.getElementById('r2-grab-bar-status');
+    const grabBtn = document.getElementById('btn-r2-open-grab');
+    const strategyDesc = document.getElementById('round2-strategy-desc');
+    if (syncEl) {
+      if (appState.round2SelectedSyncedAt) {
+        const timePart = appState.round2SelectedSyncedAt.slice(11, 19);
+        syncEl.textContent = `已同步 ${appState.round2SelectedCount} 门教务已选课（${timePart}）`;
+      } else if (appState.round2SelectedCount > 0) {
+        syncEl.textContent = `课表含 ${appState.round2SelectedCount} 门已选课程`;
+      } else {
+        syncEl.textContent = '请先一键导入教务中全部已选课程';
+      }
+    }
+    if (strategyDesc) {
+      strategyDesc.textContent = appState.round2SkippedFullCount > 0
+        ? `已取消概率计算（默认 100%），仅按可选课程数从高到低排列；已自动跳过 ${appState.round2SkippedFullCount} 个已满未选班。`
+        : '已取消概率计算（默认 100%），仅按可选课程数从高到低排列。';
+    }
+    const gst = appState.grabStatus;
+    if (grabStatusEl && grabBtn) {
+      if (isGrabActiveStatus(gst)) {
+        if (gst.status === 'armed') {
+          const liveRem = Math.max(0, grabPollSnapshotMs - (Date.now() - grabPollAtMono));
+          grabStatusEl.textContent = `待命中 · 距开抢 ${formatCountdownMs(liveRem)}`;
+          grabBtn.textContent = '查看倒计时';
+        } else if (gst.status === 'prewarming') {
+          grabStatusEl.textContent = '开抢前预热中…';
+          grabBtn.textContent = '查看抢课进度';
+        } else if (gst.status === 'cancelling') {
+          grabStatusEl.textContent = '正在安全停止任务…';
+          grabBtn.textContent = '查看状态';
+        } else if (gst.status === 'verifying') {
+          grabStatusEl.textContent = '最终课表核验中…';
+          grabBtn.textContent = '查看核验进度';
+        } else {
+          const suffix = gst.in_probe_mode ? '（404/拥堵探测中）' : `（第 ${gst.wave_count || 1} 轮）`;
+          grabStatusEl.textContent = `正在高速抢课${suffix}`;
+          grabBtn.textContent = '查看实时监控';
+        }
+      } else if (gst && gst.status === 'completed' && gst.summary) {
+        const unv = gst.summary.verified === false ? '（待核验）' : '';
+        grabStatusEl.textContent = `上次抢课${unv}：退 ${gst.summary.drop_success}/${gst.summary.drop_total} · 选 ${gst.summary.enroll_success}/${gst.summary.enroll_total}`;
+        grabBtn.textContent = '开始抢课';
+      } else {
+        grabStatusEl.textContent = '选定方案与时间，支持长时间 404 / 高并发抗压重试';
+        grabBtn.textContent = '开始抢课';
+      }
+    }
+  }
+
   function renderModeUI() {
     document.querySelectorAll('.mode-btn').forEach((button) => {
       const current = button.dataset.mode === appState.mode;
@@ -166,16 +287,43 @@
       button.setAttribute('aria-pressed', String(current));
     });
     const secondRound = appState.mode === 'round2';
-    document.getElementById('tab-arrangements').classList.toggle('hidden', secondRound);
+    document.getElementById('tab-arrangements').classList.remove('hidden');
     document.getElementById('tab-round2').classList.toggle('hidden', !secondRound);
-    document.getElementById('sidebar-description').textContent = secondRound
-      ? '查看已导入教学班的名额' : '预览无冲突的课程组合';
+    document.getElementById('round2-workflow-bar')?.classList.toggle('hidden', !secondRound);
+    document.getElementById('arrangement-strategy')?.classList.toggle('hidden', secondRound);
+    document.getElementById('round2-strategy-note')?.classList.toggle('hidden', !secondRound);
+    document.getElementById('probability-help')?.classList.toggle('hidden', secondRound);
+    document.querySelectorAll('.round2-only-item').forEach((el) => el.classList.toggle('hidden', !secondRound));
 
+    const subtitle = document.getElementById('workspace-subtitle');
+    if (subtitle) {
+      subtitle.textContent = secondRound
+        ? '二轮选课：先导入全部已选课程，再筛选未满课程、生成方案并定时抢课。'
+        : '预排每周课表，查看课程冲突与选课概率。';
+    }
+    const refreshLabel = document.getElementById('btn-refresh-bd-label');
+    const refreshBtn = document.getElementById('btn-refresh-bd');
+    if (refreshLabel && refreshBtn && !refreshBtn.disabled) {
+      refreshLabel.textContent = secondRound ? '刷新余量' : '刷新明细';
+      refreshBtn.title = secondRound ? '快速刷新已导入课程的实时剩余名额' : '刷新已导入课程的实时人数明细';
+    }
+    document.getElementById('sidebar-description').textContent = secondRound
+      ? '按可选课程数由高到低推荐方案并定时抢课' : '预览无冲突的课程组合';
+
+    // Adapt import modal controls to Round 1 vs Round 2
+    document.getElementById('imp-hide-full-wrap')?.classList.toggle('hidden', !secondRound);
+    document.getElementById('imp-fetch-bd-wrap')?.classList.toggle('hidden', secondRound);
+    document.getElementById('imp-delay-wrap')?.classList.toggle('hidden', secondRound);
+    document.getElementById('scan-fetch-bd-wrap')?.classList.toggle('hidden', secondRound);
+    document.getElementById('man-enrolled-wrap')?.classList.toggle('hidden', !secondRound);
+    document.getElementById('man-tier-fieldset')?.classList.toggle('hidden', secondRound);
+    document.querySelectorAll('.round1-only-field').forEach((el) => el.classList.toggle('hidden', secondRound));
+
+    renderRound2WorkflowBar();
     switchSidebarTab(appState.activeTab);
   }
 
   function switchSidebarTab(tab) {
-    if (appState.mode === 'round2' && tab === 'arrangements') tab = 'pool';
     if (appState.mode === 'round1' && tab === 'round2') tab = 'arrangements';
     appState.activeTab = tab;
 
@@ -194,6 +342,12 @@
   async function refreshPortalStatus(silent = true) {
     try {
       const st = await api().get_portal_status();
+      appState.portalStatus = st;
+      const portalStartBtn = document.getElementById('btn-grab-portal-start');
+      if (portalStartBtn) {
+        portalStartBtn.disabled = !st?.xkkssj;
+        if (st?.xkkssj) portalStartBtn.title = `本轮开始时间：${st.xkkssj}`;
+      }
 
       const pill = document.getElementById('portal-status-pill');
       const txt = document.getElementById('portal-status-text');
@@ -401,13 +555,17 @@
       const { course } = entries[0];
       const { probability } = course;
       const diffMeta = diffCtx?.metaByJxb.get(course.jxb_id);
+      const isRound2 = appState.mode === 'round2';
       const times = [...new Set(entries.map(({ start, end, slot }) =>
         [periodLabel(start, end), slot.week_label].filter(Boolean).join(' · ')))];
+      const statusPill = isRound2
+        ? seatBadgeMarkup(course, { showEnrolled: true })
+        : `<span class="mini-pill ${pBadgeClass(probability?.p)}">${pText(probability)}</span>`;
       return `
         <li>
           <button type="button" class="tt-stack-course" data-jxb="${esc(course.jxb_id)}">
             <span class="tt-stack-course-title">${esc(course.jxbmc || course.kcmc)}</span>
-            <span class="mini-pill ${pBadgeClass(probability?.p)}">${pText(probability)}</span>
+            ${statusPill}
             <span class="tt-stack-course-meta">${esc(course.teacher || '未知教师')} · ${esc(times.join(' / '))}</span>
             <span class="tt-stack-course-tags">
               ${diffMeta ? `<span class="mini-pill mini-diff-${esc(diffMeta.role)}">${esc(diffMeta.label)}</span>` : ''}
@@ -470,9 +628,11 @@
       const ranksText = diffCtx.selected.map((arr) => `#${arr.rank}`).join(' vs ');
       viewBadge.textContent = `对比预览 ${ranksText} · 基准 #${diffCtx.base.rank} · 共有 ${diffCtx.commonCount} 门 · 差异 ${diffCtx.diffCount} 班`;
     } else if (preview) {
-      viewBadge.textContent = `预览排列 #${preview.rank} · ${preview.total_count} 门 · ${preview.total_credits} 学分 · 联合概率 ${preview.joint_percent}%`;
+      viewBadge.textContent = appState.mode === 'round2'
+        ? `二轮预览 #${preview.rank} · ${preview.total_count} 门 · ${preview.total_credits} 学分`
+        : `预览排列 #${preview.rank} · ${preview.total_count} 门 · ${preview.total_credits} 学分 · 联合概率 ${preview.joint_percent}%`;
     } else {
-      viewBadge.textContent = appState.mode === 'round2' ? '二轮 · 全部预导入课程' : '全部预导入课程';
+      viewBadge.textContent = appState.mode === 'round2' ? '二轮 · 全部已导入课程' : '全部预导入课程';
     }
     const isPreviewing = Boolean(diffCtx || preview);
     viewBadge.classList.toggle('previewing', isPreviewing);
@@ -561,19 +721,26 @@
         if (diffMeta) {
           badges.push(`<span class="mini-pill mini-diff-${esc(diffMeta.role)}" title="所属排列方案">${esc(diffMeta.label)}</span>`);
         }
-        badges.push(`<span class="mini-pill ${pBadgeClass(prob?.p)}" title="选上概率">${pText(prob)}</span>`);
+        if (appState.mode === 'round2') {
+          badges.push(seatBadgeMarkup(c, { showEnrolled: true }));
+        } else {
+          badges.push(`<span class="mini-pill ${pBadgeClass(prob?.p)}" title="选上概率">${pText(prob)}</span>`);
+        }
         if (isSameKch) {
           badges.push('<span class="mini-pill mini-same" title="同课号候选">同课号</span>');
         }
 
         const suffixMatch = (c.jxbmc || '').match(/-\d+$/);
         const suffix = suffixMatch ? suffixMatch[0] : '';
+        const seatLabel = appState.mode === 'round2'
+          ? (c.is_enrolled ? '已选' : (isCourseFull(c) ? '已满' : `余${courseRemainingSeats(c) ?? '?'}`))
+          : `选上概率${pText(prob)}`;
 
         html += `
           <button type="button" class="${cls}"
                data-jxb="${esc(c.jxb_id)}"
                style="--start:${ev.start - 1};--span:${periodSpan};"
-               aria-label="${esc(c.jxbmc)}，${esc(c.teacher || '未知教师')}，${esc(ev.slot.raw)}，${esc(desireLabel(c.desire))}${diffMeta ? `，${esc(diffMeta.label)}` : ''}${isSameKch ? '，同课号候选' : ''}，选上概率${pText(prob)}"
+               aria-label="${esc(c.jxbmc)}，${esc(c.teacher || '未知教师')}，${esc(ev.slot.raw)}，${esc(desireLabel(c.desire))}${diffMeta ? `，${esc(diffMeta.label)}` : ''}${isSameKch ? '，同课号候选' : ''}，${esc(seatLabel)}"
                title="${esc(c.jxbmc)} | ${esc(c.teacher)} | ${esc(ev.slot.raw)}">
             <span class="tt-card-title">${c.desire === 'must' ? '★ ' : ''}${esc(c.kcmc || c.jxbmc)}${esc(suffix)}</span>
             <span class="tt-card-meta">${esc(c.teacher || '未知教师')} · ${esc(ev.slot.week_label || '')}</span>
@@ -643,7 +810,7 @@
   function renderArrCompareBar() {
     const bar = document.getElementById('arr-compare-bar');
     if (!bar) return;
-    if (appState.mode === 'round2' || appState.arrangements.length < 2) {
+    if (appState.arrangements.length < 2) {
       bar.classList.add('hidden');
       bar.innerHTML = '';
       return;
@@ -821,6 +988,7 @@
     const toTtBtn = document.getElementById('btn-diff-to-timetable');
     if (!body) return;
 
+    const isRound2 = appState.mode === 'round2';
     const selected = getSelectedDiffArrangements();
     const maxChipRank = Math.max(12, ...appState.compareRanks);
     const pickerArrs = appState.arrangements.filter((a) => a.rank <= maxChipRank);
@@ -830,7 +998,7 @@
       return `
         <button type="button" class="diff-plan-chip ${active ? 'active' : ''}" data-diff-chip="${arr.rank}" aria-pressed="${active}">
           <span>#${arr.rank}${isBase ? ' · 基准' : ''}</span>
-          <small>${arr.total_count}门 · ${arr.joint_percent.toFixed(0)}%</small>
+          <small>${isRound2 ? `${arr.total_count}门 · ${arr.total_credits}学分` : `${arr.total_count}门 · ${arr.joint_percent.toFixed(0)}%`}</small>
         </button>
       `;
     }).join('');
@@ -855,7 +1023,7 @@
     summaryEl.textContent = `对比 ${selected.length} 个方案（基准 #${base.rank}）· 同课号换班 ${diff.swapCount} 门 · 增减 ${diff.presenceCount} 门 · 完全一致 ${diff.commonCount} 门`;
 
     const baseOptions = selected
-      .map((a) => `<option value="${a.rank}" ${a.rank === base.rank ? 'selected' : ''}>方案 #${a.rank}（${a.total_count} 门 · ${a.joint_percent.toFixed(1)}%）</option>`)
+      .map((a) => `<option value="${a.rank}" ${a.rank === base.rank ? 'selected' : ''}>方案 #${a.rank}（${a.total_count} 门 · ${isRound2 ? `${a.total_credits} 学分` : `${a.joint_percent.toFixed(1)}%`}）</option>`)
       .join('');
 
     const planHeadCols = selected.map((arr) => {
@@ -873,16 +1041,7 @@
       `;
     }).join('');
 
-    const metricRows = `
-      <tr>
-        <th scope="row">门数 / 总学分</th>
-        ${selected.map((a) => {
-          const isBase = a.rank === base.rank;
-          const dCount = isBase ? '' : formatSignedDelta(a.total_count - base.total_count, 0, ' 门');
-          const dCred = isBase ? '' : formatSignedDelta(a.total_credits - base.total_credits, 1, ' 学分');
-          return `<td class="${isBase ? 'is-base-col' : ''}"><b>${a.total_count} 门 · ${a.total_credits} 学分</b> ${dCount} ${dCred}</td>`;
-        }).join('')}
-      </tr>
+    const probMetricRows = isRound2 ? '' : `
       <tr>
         <th scope="row">联合选上概率</th>
         ${selected.map((a) => {
@@ -899,6 +1058,19 @@
           return `<td class="${isBase ? 'is-base-col' : ''}">预计 <b>${a.expected_courses.toFixed(2)}</b> 门 ${dExp}<div class="muted">稳选（≥${appState.stableProbabilityPercent}%）${a.stable_count} 门</div></td>`;
         }).join('')}
       </tr>
+    `;
+
+    const metricRows = `
+      <tr>
+        <th scope="row">门数 / 总学分</th>
+        ${selected.map((a) => {
+          const isBase = a.rank === base.rank;
+          const dCount = isBase ? '' : formatSignedDelta(a.total_count - base.total_count, 0, ' 门');
+          const dCred = isBase ? '' : formatSignedDelta(a.total_credits - base.total_credits, 1, ' 学分');
+          return `<td class="${isBase ? 'is-base-col' : ''}"><b>${a.total_count} 门 · ${a.total_credits} 学分</b> ${dCount} ${dCred}</td>`;
+        }).join('')}
+      </tr>
+      ${probMetricRows}
       <tr>
         <th scope="row">想要程度构成</th>
         ${selected.map((a) => {
@@ -922,7 +1094,9 @@
           <td class="${a.rank === base.rank ? 'is-base-col' : ''}">
             <div class="diff-col-actions">
               <button type="button" class="btn btn-xs btn-secondary" data-diff-single-preview="${a.rank}">预览 #${a.rank}</button>
-              <button type="button" class="btn btn-xs btn-primary" data-diff-apply="${a.rank}">选取 #${a.rank}</button>
+              ${isRound2
+                ? `<button type="button" class="btn btn-xs btn-primary" data-diff-grab="${a.rank}">定时抢课 #${a.rank}</button>`
+                : `<button type="button" class="btn btn-xs btn-primary" data-diff-apply="${a.rank}">选取 #${a.rank}</button>`}
             </div>
           </td>
         `).join('')}
@@ -940,6 +1114,10 @@
       return '<span class="mini-pill mini-p-high">✓ 各方案一致</span>';
     };
 
+    const courseTag = (c) => isRound2
+      ? seatBadgeMarkup(c, { showEnrolled: true })
+      : `<span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability)}</span>`;
+
     const courseRows = visibleGroups.length
       ? visibleGroups.map((group) => {
           const baseCourse = group.byRank.get(base.rank) || null;
@@ -954,7 +1132,7 @@
               }
               return `
                 <td class="is-base-col diff-cell-base">
-                  <div class="diff-cell-title"><b>${esc(c.jxbmc)}</b> <span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability)}</span></div>
+                  <div class="diff-cell-title"><b>${esc(c.jxbmc)}</b> ${courseTag(c)}</div>
                   <div class="muted">${esc(c.teacher || '未知教师')} · ${esc(schedText || '未标注时间')}</div>
                 </td>
               `;
@@ -974,7 +1152,7 @@
             if (c && !baseCourse) {
               return `
                 <td class="diff-cell-add">
-                  <div class="diff-cell-title"><span class="diff-badge add">+ 新增</span> <b>${esc(c.jxbmc)}</b> <span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability)}</span></div>
+                  <div class="diff-cell-title"><span class="diff-badge add">+ 新增</span> <b>${esc(c.jxbmc)}</b> ${courseTag(c)}</div>
                   <div class="muted">${esc(c.teacher || '未知教师')} · ${esc(schedText || '未标注时间')}</div>
                 </td>
               `;
@@ -990,7 +1168,7 @@
             // Same course code, swapped teaching class!
             const teacherChanged = (c.teacher || '') !== (baseCourse.teacher || '');
             const timeChanged = (c.schedule_text || '') !== (baseCourse.schedule_text || '');
-            const pDelta = c.probability?.p != null && baseCourse.probability?.p != null
+            const pDelta = !isRound2 && c.probability?.p != null && baseCourse.probability?.p != null
               ? formatSignedDelta(c.probability.p_percent - baseCourse.probability.p_percent, 0, '%')
               : '';
             return `
@@ -998,7 +1176,7 @@
                 <div class="diff-cell-title">
                   <span class="diff-badge swap">⇄ 换班</span>
                   <b>${esc(c.jxbmc)}</b>
-                  <span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability)}</span>
+                  ${courseTag(c)}
                   ${pDelta}
                 </div>
                 <div class="${teacherChanged ? 'diff-changed-field' : 'muted'}">${teacherChanged ? '教师变更：' : ''}${esc(c.teacher || '未知教师')}</div>
@@ -1073,42 +1251,55 @@
   function renderArrangements() {
     renderArrCompareBar();
     const box = document.getElementById('arrangements-list');
-    if (appState.mode === 'round2') {
-      box.innerHTML = '';
-      return;
-    }
+    const isRound2 = appState.mode === 'round2';
     if (!appState.courses.length) {
-      box.innerHTML = `<div class="empty-state"><span class="plan-icon" aria-hidden="true"><i></i><i></i><i></i></span><strong>暂无排列建议</strong>导入课程后自动生成选课方案。</div>`;
+      box.innerHTML = `<div class="empty-state"><span class="plan-icon" aria-hidden="true"><i></i><i></i><i></i></span><strong>暂无排列建议</strong>${
+        isRound2 ? '请先导入全部已选课程，再搜索添加未满候选课。' : '导入课程后自动生成选课方案。'
+      }</div>`;
       return;
     }
     if (!appState.arrangements.length) {
-      box.innerHTML = `<div class="empty-state">未能生成有效排列，请检查课程时间格式。</div>`;
+      box.innerHTML = `<div class="empty-state">${
+        isRound2 ? '当前没有可选的未满课程组合，请检查课表余量或导入未满课程。' : '未能生成有效排列，请检查课程时间格式。'
+      }</div>`;
       return;
     }
 
-    const stableStrategy = appState.arrangementStrategy === 'stable_courses';
+    const stableStrategy = !isRound2 && appState.arrangementStrategy === 'stable_courses';
     box.innerHTML = appState.arrangements
       .map((arr) => {
         const isPreview = !appState.diffPreviewActive && appState.previewRank === arr.rank;
         const isCompared = appState.compareRanks.includes(arr.rank);
         const pCls = arr.joint_probability >= 0.6 ? 'good' : arr.joint_probability >= 0.25 ? 'mid' : 'low';
         const jointMetric = `<span class="metric-tag ${pCls}" title="所有课程联合选上概率 Π(p)">联合概率 ${arr.joint_percent.toFixed(1)}%</span>`;
-        const headlineMetric = stableStrategy
-          ? `<span class="metric-tag good">≥ ${appState.stableProbabilityPercent}% · ${arr.stable_count} 门</span>`
-          : jointMetric;
+        const headlineMetric = isRound2
+          ? `<span class="metric-tag good">可选 ${arr.total_count} 门</span>`
+          : stableStrategy
+            ? `<span class="metric-tag good">≥ ${appState.stableProbabilityPercent}% · ${arr.stable_count} 门</span>`
+            : jointMetric;
         const rowsHtml = arr.courses
           .map((c) => {
             const pr = c.probability;
+            const rightBadge = isRound2
+              ? seatBadgeMarkup(c, { showEnrolled: true })
+              : `<span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>`;
             return `
               <div class="arr-course-row">
                 <span class="desire-pill ${esc(c.desire)}">${esc(desireLabel(c.desire))}</span>
                 <span class="arr-course-name" title="${esc(c.jxbmc)} (${esc(c.teacher)})">${esc(c.jxbmc)}</span>
                 <span class="muted">${esc(c.teacher)}</span>
-                <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>
+                ${rightBadge}
               </div>
             `;
           })
           .join('');
+
+        const extraMetrics = isRound2
+          ? ''
+          : `${stableStrategy
+              ? `${jointMetric}<span class="metric-tag" title="方案内各门课估算概率之和">预计选中 ${arr.expected_courses.toFixed(2)} 门</span>`
+              : `<span class="metric-tag" title="排列内课程平均概率">均概率 ${arr.avg_percent.toFixed(1)}%</span>`}
+             ${arr.has_unfetched ? `<span class="metric-tag mid">含未采集明细</span>` : ''}`;
 
         return `
           <div class="arr-card ${isPreview ? 'active-preview' : ''} ${isCompared ? 'is-compared' : ''}">
@@ -1123,10 +1314,7 @@
               <span class="metric-tag">★特别想要 ${arr.must_count}</span>
               <span class="metric-tag">一般 ${arr.normal_count}</span>
               ${arr.optional_count ? `<span class="metric-tag">可丢弃 ${arr.optional_count}</span>` : ''}
-              ${stableStrategy
-                ? `${jointMetric}<span class="metric-tag" title="方案内各门课估算概率之和">预计选中 ${arr.expected_courses.toFixed(2)} 门</span>`
-                : `<span class="metric-tag" title="排列内课程平均概率">均概率 ${arr.avg_percent.toFixed(1)}%</span>`}
-              ${arr.has_unfetched ? `<span class="metric-tag mid">含未采集明细</span>` : ''}
+              ${extraMetrics}
             </div>
             <div class="arr-courses">${rowsHtml}</div>
             <div class="arr-actions">
@@ -1138,9 +1326,9 @@
               <button class="btn btn-xs btn-secondary btn-arr-preview" data-rank="${arr.rank}" aria-pressed="${isPreview}">
                 ${isPreview ? '正在预览' : '预览课表'}
               </button>
-              <button class="btn btn-xs btn-primary btn-arr-apply" data-rank="${arr.rank}">
-                一键选取
-              </button>
+              ${isRound2
+                ? `<button class="btn btn-xs btn-primary btn-arr-grab" data-rank="${arr.rank}">定时抢课</button>`
+                : `<button class="btn btn-xs btn-primary btn-arr-apply" data-rank="${arr.rank}">一键选取</button>`}
             </div>
           </div>
         `;
@@ -1152,6 +1340,7 @@
     const box = document.getElementById('pool-list');
     const kw = (document.getElementById('pool-search').value || '').trim().toLowerCase();
     const df = document.getElementById('pool-desire-filter').value;
+    const isRound2 = appState.mode === 'round2';
 
     const list = appState.courses.filter((c) => {
       if (df !== 'ALL' && c.desire !== df) return false;
@@ -1175,9 +1364,16 @@
         const bd = c.breakdown;
         const sameConfs = (c.conflicts || []).filter((x) => x.reasons.includes('same_course')).length;
         const timeConfs = (c.conflicts || []).filter((x) => x.reasons.includes('time_overlap')).length;
-        const bdLine = bd
-          ? `实时 ${bd.total_real}/${capText(c.capacity)}（预${bd.preset_count} 培${bd.plan_count} 高${bd.senior_count} 其${bd.other_count}）`
-          : `列表参考 ${c.ref_enrolled}/${capText(c.capacity)}（未采集明细）`;
+        const cur = courseEnrolledCount(c);
+        const rem = courseRemainingSeats(c);
+        const bdLine = isRound2
+          ? `人数 ${cur}/${capText(c.capacity)}${rem === null ? '（容量待补全）' : rem > 0 ? `（余 ${rem}）` : '（已满）'}`
+          : bd
+            ? `实时 ${bd.total_real}/${capText(c.capacity)}（预${bd.preset_count} 培${bd.plan_count} 高${bd.senior_count} 其${bd.other_count}）`
+            : `列表参考 ${c.ref_enrolled}/${capText(c.capacity)}（未采集明细）`;
+        const headBadge = isRound2
+          ? `<div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">${seatBadgeMarkup(c, { showEnrolled: true })}</div>`
+          : `<span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>`;
 
         return `
           <div class="pool-card desire-${esc(c.desire)}">
@@ -1186,7 +1382,7 @@
                 <div class="pool-title">${esc(c.jxbmc)}</div>
                 <div class="muted">${esc(c.kch_id)} · ${c.credits} 学分 · ${esc(c.teacher)} ${esc(c.teacher_title)} · ${esc(c.campus)}</div>
               </div>
-              <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>
+              ${headBadge}
             </div>
             <div class="pool-meta">
               <div>${esc((c.schedule_text || '未解析时间').replace(/\n/g, ' / '))}</div>
@@ -1221,7 +1417,7 @@
     const box = document.getElementById('round2-list');
     if (appState.mode !== 'round2') return;
     if (!appState.courses.length) {
-      box.innerHTML = `<div class="empty-state">暂无预导入课程，导入后可在此对比实时剩余名额。</div>`;
+      box.innerHTML = `<div class="empty-state">暂无已导入课程，请先导入已选课程和未满候选课。</div>`;
       return;
     }
 
@@ -1241,20 +1437,19 @@
         const hasCap = (c.capacity || 0) > 0;
         const rem = hasCap ? c.capacity - cur : null;
         const tagCls = !hasCap ? 'mid' : rem > 0 ? 'good' : 'low';
-        const remText = !hasCap ? '容量待补全' : rem < 0 ? `超容 ${Math.abs(rem)}` : `余 ${rem}`;
+        const remText = !hasCap ? '容量待补全' : rem < 0 ? `超容 ${Math.abs(rem)}` : rem === 0 ? '已满' : `余 ${rem}`;
         return `
           <div class="pool-card desire-${esc(c.desire)}">
             <div class="pool-head">
               <div>
-                <div class="pool-title">${esc(c.jxbmc)}</div>
+                <div class="pool-title">${esc(c.jxbmc)} ${c.is_enrolled ? '<span class="mini-pill mini-enrolled">已选</span>' : ''}</div>
                 <div class="muted">${esc(c.kch_id)} · ${esc(c.teacher)} · ${esc(c.campus)}</div>
               </div>
               <span class="metric-tag ${tagCls}">${remText}</span>
             </div>
             <div class="pool-meta">
               <div>${esc((c.schedule_text || '').replace(/\n/g, ' / '))}</div>
-              <div>人数：${cur} / ${capText(c.capacity)} ${c.breakdown ? '（实时统计）' : '（列表参考）'}</div>
-              ${c.probability?.tier && c.probability.tier !== 'plan' ? `<div><span class="mini-pill ${pBadgeClass(c.probability?.p)}">${pText(c.probability)}</span></div>` : ''}
+              <div>人数：${cur} / ${capText(c.capacity)} ${c.breakdown ? '（实时统计）' : '（实时余量）'}</div>
             </div>
           </div>
         `;
@@ -1282,6 +1477,7 @@
     appState.detailTrigger = returnFocus;
 
     const bd = c.breakdown;
+    const isRound2 = appState.mode === 'round2';
     document.getElementById('detail-title').textContent = `${c.jxbmc} (${c.kch_id})`;
 
     const tiersHtml = bd
@@ -1293,6 +1489,34 @@
         </div>
         <div class="muted" style="margin-top:6px">已选总计：<b>${bd.total_real}</b> / 总名额 <b>${c.capacity > 0 ? c.capacity : '待补全'}</b> ${bd.my_tier ? `· 明细档位 ★${esc(bd.my_tier)}` : ''}</div>`
       : `<div class="muted">尚未采集该教学班的人数明细，请点击顶部“↻ 刷新明细”。</div>`;
+
+    const cur = courseEnrolledCount(c);
+    const rem = courseRemainingSeats(c);
+    const quotaBoxHtml = isRound2
+      ? `<div class="breakdown-box">
+           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+             <b>二轮实时名额状态</b>
+             <div style="display:flex;gap:6px;align-items:center">${seatBadgeMarkup(c, { showEnrolled: true })}</div>
+           </div>
+           <div class="muted" style="margin-top:6px">
+             当前人数：<b>${cur}</b> / 课容量 <b>${c.capacity > 0 ? c.capacity : '待补全'}</b>
+             ${rem !== null ? ` · 剩余名额 <b>${Math.max(0, rem)}</b>` : ''}
+             ${c.is_enrolled ? ' · 该教学班已在当前教务已选课表中' : ''}
+           </div>
+         </div>`
+      : `<div class="breakdown-box">
+           <div style="display:flex;justify-content:space-between;align-items:center">
+             <b>实时人数明细与选上概率</b>
+             <span id="detail-probability" class="mini-pill" style="font-size:12px;padding:2px 8px"></span>
+           </div>
+           <fieldset id="detail-tier-picker" class="strategy-picker detail-tier-picker">
+             <legend>概率估算档位</legend>
+             <div class="strategy-options">${probabilityTierOptions('detail', c.probability?.tier)}</div>
+           </fieldset>
+           <div id="detail-formula" class="muted" style="margin-top:4px;font-family:monospace"></div>
+           <div id="detail-probability-note" class="muted"></div>
+           ${tiersHtml}
+         </div>`;
 
     const conflictHtml = (c.conflicts || []).length
       ? c.conflicts
@@ -1323,52 +1547,42 @@
         </div>
       </div>
 
-      <div class="breakdown-box">
-        <div style="display:flex;justify-content:space-between;align-items:center">
-          <b>实时人数明细与选上概率</b>
-          <span id="detail-probability" class="mini-pill" style="font-size:12px;padding:2px 8px"></span>
-        </div>
-        <fieldset id="detail-tier-picker" class="strategy-picker detail-tier-picker">
-          <legend>概率估算档位</legend>
-          <div class="strategy-options">${probabilityTierOptions('detail', c.probability?.tier)}</div>
-        </fieldset>
-        <div id="detail-formula" class="muted" style="margin-top:4px;font-family:monospace"></div>
-        <div id="detail-probability-note" class="muted"></div>
-        ${tiersHtml}
-      </div>
+      ${quotaBoxHtml}
 
       <div>
         <h2 class="detail-subheading">冲突课程（含同课号）</h2>
         ${conflictHtml}
       </div>
     `;
-    renderDetailProbability(c);
 
-    const tierPicker = document.getElementById('detail-tier-picker');
-    let savedTier = c.probability?.tier ?? 'plan';
-    let savingTier = false;
-    tierPicker.addEventListener('change', async () => {
-      if (savingTier) return;
-      savingTier = true;
-      try {
-        let selected = tierPicker.querySelector('input:checked').value;
-        while (selected !== savedTier) {
-          const res = await api().update_probability_tier(jxbId, selected);
-          if (!res.ok) throw new Error(res.error || '未能保存概率估算档位');
-          savedTier = selected;
-          applyAppState(res.state);
-          const updated = res.state.courses.find((x) => x.jxb_id === jxbId);
-          if (tierPicker.isConnected && updated) renderDetailProbability(updated);
-          selected = tierPicker.querySelector('input:checked').value;
+    if (!isRound2) {
+      renderDetailProbability(c);
+      const tierPicker = document.getElementById('detail-tier-picker');
+      let savedTier = c.probability?.tier ?? 'plan';
+      let savingTier = false;
+      tierPicker.addEventListener('change', async () => {
+        if (savingTier) return;
+        savingTier = true;
+        try {
+          let selected = tierPicker.querySelector('input:checked').value;
+          while (selected !== savedTier) {
+            const res = await api().update_probability_tier(jxbId, selected);
+            if (!res.ok) throw new Error(res.error || '未能保存概率估算档位');
+            savedTier = selected;
+            applyAppState(res.state);
+            const updated = res.state.courses.find((x) => x.jxb_id === jxbId);
+            if (tierPicker.isConnected && updated) renderDetailProbability(updated);
+            selected = tierPicker.querySelector('input:checked').value;
+          }
+          toast(`概率估算档位已设为${PROBABILITY_TIER_LABELS[savedTier]}`, 'ok');
+        } catch (err) {
+          tierPicker.querySelector(`input[value="${savedTier}"]`).checked = true;
+          toast(`更新概率估算档位失败。${err.message}`, 'err');
+        } finally {
+          savingTier = false;
         }
-        toast(`概率估算档位已设为${PROBABILITY_TIER_LABELS[savedTier]}`, 'ok');
-      } catch (err) {
-        tierPicker.querySelector(`input[value="${savedTier}"]`).checked = true;
-        toast(`更新概率估算档位失败。${err.message}`, 'err');
-      } finally {
-        savingTier = false;
-      }
-    });
+      });
+    }
 
     document.getElementById('detail-desire-sel').addEventListener('change', async (ev) => {
       const sync = document.getElementById('detail-sync-kch').checked;
@@ -1400,9 +1614,10 @@
     containerId,
     list,
     checkPrefix,
-    { preserveSelection = false, excludeEarlyMorning = false, reduceConflicts = false } = {}
+    { preserveSelection = false, excludeEarlyMorning = false, reduceConflicts = false, hideFull = false } = {}
   ) {
     const box = document.getElementById(containerId);
+    const isRound2 = appState.mode === 'round2';
     if (!box._selectionState || !preserveSelection) {
       box._selectionState = new Map();
     } else {
@@ -1417,10 +1632,19 @@
       });
     }
 
+    const emptyStats = {
+      totalCount: 0,
+      visibleCount: 0,
+      hiddenEarlyCount: 0,
+      ...(hideFull ? { hiddenFullCount: 0 } : {}),
+      noConflictCount: 0,
+      conflictCount: 0,
+    };
+
     if (!list.length) {
       box.innerHTML = `<div class="empty-state">暂无可导入的教学班数据。</div>`;
       updateImportSelectedCount();
-      return { totalCount: 0, visibleCount: 0, hiddenEarlyCount: 0, noConflictCount: 0, conflictCount: 0 };
+      return emptyStats;
     }
 
     const selectionState = box._selectionState;
@@ -1430,16 +1654,23 @@
     const existingCourses = new Map(appState.courses.map((c) => [c.jxb_id, c]));
     const hasPoolCourses = appState.courses.length > 0;
 
-    const entries = list.map((c, idx) => ({
-      course: c,
-      idx,
-      early8: hasEarlyMorning(c),
-      conflict: analyzeCandidateConflicts(c, appState.courses),
-    }));
+    const entries = list.map((c, idx) => {
+      const saved = existingCourses.get(c.jxb_id);
+      const enrolled = Boolean(c.is_enrolled || saved?.is_enrolled);
+      const fullBlocked = isRound2 && !enrolled && isCourseFull(c);
+      return {
+        course: c,
+        idx,
+        enrolled,
+        fullBlocked,
+        early8: hasEarlyMorning(c),
+        conflict: analyzeCandidateConflicts(c, appState.courses),
+      };
+    });
 
-    if (excludeEarlyMorning) {
-      for (const entry of entries) {
-        if (entry.early8 && selectionState.has(entry.course.jxb_id)) {
+    for (const entry of entries) {
+      if ((excludeEarlyMorning && entry.early8) || (hideFull && entry.fullBlocked) || entry.fullBlocked) {
+        if (selectionState.has(entry.course.jxb_id)) {
           selectionState.set(entry.course.jxb_id, {
             ...selectionState.get(entry.course.jxb_id),
             checked: false,
@@ -1448,17 +1679,29 @@
       }
     }
 
-    const visible = excludeEarlyMorning ? entries.filter((e) => !e.early8) : entries;
-    const hiddenEarlyCount = entries.length - visible.length;
+    const afterEarly = excludeEarlyMorning ? entries.filter((e) => !e.early8) : entries;
+    const hiddenEarlyCount = entries.length - afterEarly.length;
+    const visible = hideFull ? afterEarly.filter((e) => !e.fullBlocked) : afterEarly;
+    const hiddenFullCount = afterEarly.length - visible.length;
 
     if (!visible.length) {
-      box.innerHTML = `<div class="empty-state">当前共 ${entries.length} 个结果均含早八（早上 1–2 节），已被一键排除。可取消勾选「排除早八」查看，或继续搜索更多课程。</div>`;
+      const reasons = [];
+      if (hiddenFullCount > 0) reasons.push(`${hiddenFullCount} 个已满教学班被隐藏`);
+      if (hiddenEarlyCount > 0) reasons.push(`${hiddenEarlyCount} 个早八班被一键排除`);
+      box.innerHTML = `<div class="empty-state">当前共 ${entries.length} 个结果（${reasons.join('，') || '均已被过滤'}）。可调整筛选项或继续搜索更多课程。</div>`;
       updateImportSelectedCount();
-      return { totalCount: entries.length, visibleCount: 0, hiddenEarlyCount, noConflictCount: 0, conflictCount: 0 };
+      return {
+        totalCount: entries.length,
+        visibleCount: 0,
+        hiddenEarlyCount,
+        ...(hideFull ? { hiddenFullCount } : {}),
+        noConflictCount: 0,
+        conflictCount: 0,
+      };
     }
 
     const renderRow = (entry) => {
-      const { course: c, idx, early8, conflict } = entry;
+      const { course: c, idx, early8, conflict, enrolled, fullBlocked } = entry;
       const saved = existingCourses.get(c.jxb_id);
       const selection = selectionState.get(c.jxb_id);
       const desire = selection?.desire || saved?.desire || defaultDesire;
@@ -1475,13 +1718,32 @@
         conflictBadgeHtml = `<div class="imp-conflict-line"><span class="mini-pill mini-p-high">✓ 无冲突</span></div>`;
       }
 
+      const rowClasses = [
+        conflict.count > 0 ? 'has-time-conflict' : '',
+        fullBlocked ? 'is-full-disabled' : '',
+      ].filter(Boolean).join(' ');
+
+      const sixthCellHtml = isRound2
+        ? (fullBlocked
+            ? '<span class="mini-pill mini-conflict">已满 · 不可导入</span>'
+            : seatBadgeMarkup({ ...c, is_enrolled: enrolled }, { showEnrolled: enrolled }))
+        : importProbabilityMarkup(c, saved);
+
+      const titleTag = enrolled
+        ? '<span class="mini-pill mini-enrolled">教务已选</span>'
+        : saved
+          ? '<span class="mini-pill mini-p-high">已在课表</span>'
+          : conflict.hasSameKch
+            ? '<span class="mini-pill mini-same">同课号候选</span>'
+            : '';
+
       return `
-        <tr data-idx="${idx}" data-jxb="${esc(c.jxb_id)}" class="${conflict.count > 0 ? 'has-time-conflict' : ''}">
-          <td><input type="checkbox" class="${checkPrefix}-chk" data-idx="${idx}" aria-label="选择 ${esc(c.jxbmc)}" ${selection?.checked ? 'checked' : ''} /></td>
+        <tr data-idx="${idx}" data-jxb="${esc(c.jxb_id)}" class="${rowClasses}">
+          <td><input type="checkbox" class="${checkPrefix}-chk" data-idx="${idx}" aria-label="选择 ${esc(c.jxbmc)}" ${selection?.checked && !fullBlocked ? 'checked' : ''} ${fullBlocked ? 'disabled title="二轮仅允许导入未满教学班"' : ''} /></td>
           <td>
             <div class="imp-class-title">
               <b>${esc(c.jxbmc)}</b>
-              ${saved ? '<span class="mini-pill mini-p-high">已在课表</span>' : conflict.hasSameKch ? '<span class="mini-pill mini-same">同课号候选</span>' : ''}
+              ${titleTag}
             </div>
             <div class="muted">${esc(c.kch_id)} · ${c.credits} 学分</div>
           </td>
@@ -1492,9 +1754,9 @@
             ${conflictBadgeHtml}
           </td>
           <td class="imp-breakdown">${importBreakdownMarkup(c)}</td>
-          <td class="imp-probability">${importProbabilityMarkup(c, saved)}</td>
+          <td class="imp-probability">${sixthCellHtml}</td>
           <td>
-            <select class="select ${checkPrefix}-desire" data-idx="${idx}" aria-label="${esc(c.jxbmc)} 的想要程度">
+            <select class="select ${checkPrefix}-desire" data-idx="${idx}" aria-label="${esc(c.jxbmc)} 的想要程度" ${fullBlocked ? 'disabled' : ''}>
               <option value="must" ${desire === 'must' ? 'selected' : ''}>特别想要</option>
               <option value="normal" ${desire === 'normal' ? 'selected' : ''}>一般</option>
               <option value="optional" ${desire === 'optional' ? 'selected' : ''}>可灵活丢弃</option>
@@ -1550,8 +1812,8 @@
             <th scope="col">教学班 / 课程号</th>
             <th scope="col">教师</th>
             <th scope="col">上课时间 / 校区</th>
-            <th scope="col">实时人数明细</th>
-            <th scope="col">选上概率</th>
+            <th scope="col">${isRound2 ? '人数 / 容量' : '实时人数明细'}</th>
+            <th scope="col">${isRound2 ? '剩余名额' : '选上概率'}</th>
             <th scope="col">想要程度</th>
           </tr>
         </thead>
@@ -1563,6 +1825,7 @@
       totalCount: entries.length,
       visibleCount: visible.length,
       hiddenEarlyCount,
+      ...(hideFull ? { hiddenFullCount } : {}),
       noConflictCount,
       conflictCount,
     };
@@ -1571,10 +1834,12 @@
   function renderLiveSearchCandidates({ preserveSelection = true } = {}) {
     const excludeEarlyMorning = Boolean(document.getElementById('imp-exclude-early8')?.checked);
     const reduceConflicts = Boolean(document.getElementById('imp-reduce-conflict')?.checked);
+    const hideFull = appState.mode === 'round2' && Boolean(document.getElementById('imp-hide-full')?.checked);
     return renderImportCandidates('imp-live-results', appState.liveCandidates, 'live', {
       preserveSelection,
       excludeEarlyMorning,
       reduceConflicts,
+      hideFull,
     });
   }
 
@@ -1592,8 +1857,8 @@
     }
     footer.classList.remove('hidden');
     const prefix = tab === 'live-search' ? 'live' : 'scan';
-    const count = document.querySelectorAll(`.${prefix}-chk:checked`).length;
-    const total = document.querySelectorAll(`.${prefix}-chk`).length;
+    const count = document.querySelectorAll(`.${prefix}-chk:checked:not(:disabled)`).length;
+    const total = document.querySelectorAll(`.${prefix}-chk:not(:disabled)`).length;
     const selectAll = document.getElementById(`${prefix === 'live' ? 'imp' : 'scan'}-check-all`);
     selectAll.checked = total > 0 && count === total;
     selectAll.indeterminate = count > 0 && count < total;
@@ -1606,6 +1871,7 @@
     const startInput = document.getElementById('imp-search-start');
     const endInput = document.getElementById('imp-search-end');
     const countInput = document.getElementById('imp-search-count');
+    const hideFullInput = document.getElementById('imp-hide-full');
     const excludeEarlyInput = document.getElementById('imp-exclude-early8');
     const reduceConflictInput = document.getElementById('imp-reduce-conflict');
     const detailsInput = document.getElementById('imp-fetch-bd');
@@ -1639,6 +1905,11 @@
       if (!appState.liveCandidates.length) return;
       const stats = renderLiveSearchCandidates({ preserveSelection });
       let text = baseStatusText || `找到 ${stats.totalCount} 个教学班。`;
+      if (stats.hiddenFullCount > 0) {
+        text += ` 已隐藏 ${stats.hiddenFullCount} 个已满班。`;
+      } else if (appState.mode === 'round2' && hideFullInput && !hideFullInput.checked && lastQuery?.filter?.hide_full) {
+        text += ' 已取消隐藏已满，重新搜索可查看已满教学班（仅作参考，不可导入）。';
+      }
       if (stats.hiddenEarlyCount > 0) {
         text += ` 已排除 ${stats.hiddenEarlyCount} 个早八班，展示 ${stats.visibleCount} 个。`;
       } else if (!excludeEarlyInput.checked && lastQuery?.filter?.exclude_early_morning) {
@@ -1650,11 +1921,12 @@
       status.textContent = text;
     }
 
+    if (hideFullInput) hideFullInput.addEventListener('change', () => refreshLiveResultsDisplay(true));
     excludeEarlyInput.addEventListener('change', () => refreshLiveResultsDisplay(true));
     reduceConflictInput.addEventListener('change', () => refreshLiveResultsDisplay(true));
 
     function queueBreakdowns(query, candidates, startIndex) {
-      if (!query.fetchDetails || !candidates.length) return;
+      if (appState.mode === 'round2' || !query.fetchDetails || !candidates.length) return;
       query.pendingDetails++;
       detailsStatus.textContent = '正在后台查询人数明细，可以先勾选课程。';
 
@@ -1754,13 +2026,15 @@
       const end_period = Number(data.get('end_period')) || null;
       const period_count = Number(data.get('period_count')) || null;
       const exclude_early_morning = data.has('exclude_early_morning');
-      const filter = day || start_period || end_period || period_count || exclude_early_morning
+      const hide_full = appState.mode === 'round2' && data.has('hide_full');
+      const filter = day || start_period || end_period || period_count || exclude_early_morning || hide_full
         ? {
             day,
             start_period,
             end_period,
             period_count,
             ...(exclude_early_morning ? { exclude_early_morning: true } : {}),
+            ...(hide_full ? { hide_full: true } : {}),
           }
         : null;
       if (start_period !== null && end_period !== null && start_period > end_period) {
@@ -1771,7 +2045,7 @@
       }
       runSearch({
         keyword,
-        fetchDetails: data.has('fetch_breakdowns'),
+        fetchDetails: appState.mode !== 'round2' && data.has('fetch_breakdowns'),
         delayMs: Number(data.get('delay_ms')) || 350,
         filter,
         pendingDetails: 0,
@@ -1918,6 +2192,463 @@
   }
 
   // -------------------------
+  // Round 2 Import Selected & Timed High-Availability Grab Console
+  // -------------------------
+  function toLocalDatetimeInputValue(date) {
+    const pad2 = (n) => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+  }
+
+  function parsePortalTimeText(raw) {
+    const text = String(raw || '').trim();
+    const m = text.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    if (!m) return null;
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] || 0));
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  async function importAllSelectedCourses() {
+    const btn = document.getElementById('btn-r2-import-selected');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '导入中…';
+    }
+    try {
+      const res = await api().import_selected_courses('normal');
+      if (!res.ok) {
+        toast(res.error || '导入教务已选课程失败', 'err');
+        return;
+      }
+      applyAppState(res.state);
+      toast(`已同步导入全部 ${res.imported} 门教务已选课程`, 'ok');
+    } catch (err) {
+      toast(`导入已选课程失败：${err.message}`, 'err');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '一键导入已选';
+      }
+    }
+  }
+
+  function setGrabModalView(monitorMode) {
+    appState.grabMonitorMode = monitorMode;
+    document.getElementById('grab-config-panel')?.classList.toggle('hidden', monitorMode);
+    document.getElementById('grab-monitor-panel')?.classList.toggle('hidden', !monitorMode);
+
+    const active = isGrabActiveStatus(appState.grabStatus);
+    document.getElementById('btn-grab-start')?.classList.toggle('hidden', monitorMode);
+    document.getElementById('btn-grab-now')?.classList.toggle('hidden', monitorMode);
+    document.getElementById('btn-grab-cancel')?.classList.toggle('hidden', !monitorMode || !active);
+    document.getElementById('btn-grab-back-config')?.classList.toggle('hidden', !monitorMode || active);
+    const closeBtn = document.getElementById('btn-grab-close');
+    if (closeBtn) closeBtn.textContent = (monitorMode && active) ? '后台运行' : '关闭';
+  }
+
+  async function loadGrabPreview() {
+    const sel = document.getElementById('grab-arr-select');
+    const previewBox = document.getElementById('grab-preview-box');
+    const startBtn = document.getElementById('btn-grab-start');
+    const nowBtn = document.getElementById('btn-grab-now');
+    if (!sel || !previewBox) return;
+
+    const rank = Number(sel.value);
+    const arr = appState.arrangements.find((a) => a.rank === rank);
+    if (!arr) {
+      previewBox.innerHTML = `<div class="empty-state">暂无可选方案，请先导入已选课程和未满候选课。</div>`;
+      if (startBtn) startBtn.disabled = true;
+      if (nowBtn) nowBtn.disabled = true;
+      return;
+    }
+    appState.grabSelectedRank = rank;
+    const dropUnmatched = Boolean(document.getElementById('grab-drop-unmatched')?.checked);
+    previewBox.innerHTML = `<div class="empty-state" role="status">正在读取教务已选课程并计算退选 / 选入计划…</div>`;
+    if (startBtn) startBtn.disabled = true;
+    if (nowBtn) nowBtn.disabled = true;
+
+    try {
+      const res = await api().preview_round2_grab(arr.jxb_ids, dropUnmatched);
+      if (!res.ok) {
+        previewBox.innerHTML = `<div class="alert-box alert-danger" role="alert">无法生成抢课计划：${esc(res.error || '请确认已登录教务选课页')}</div>`;
+        return;
+      }
+      const plan = res.plan;
+      let html = '';
+      if (plan.has_preset_drop) {
+        html += `<div class="alert-box alert-danger">注意：此方案将退选<strong>系统预置或调整的课程</strong>，请确认无误后再启动定时抢课。</div>`;
+      } else {
+        html += `<div class="alert-box alert-info">到点后将并发退选不需要的课程，并立即抢入目标方案（无冲突新课直接并发开抢，冲突新课在对应退课成功的瞬间零延迟接力）。</div>`;
+      }
+
+      html += `<div class="diff-section"><h2>保留 · ${plan.keep.length} 门</h2>`;
+      html += plan.keep.length
+        ? plan.keep.map((k) => `<div class="diff-item keep">${esc(k.jxbmc)} (${esc(k.kch_id)}) · ${esc(k.teacher)}</div>`).join('')
+        : `<div class="muted">无</div>`;
+      html += `</div>`;
+
+      html += `<div class="diff-section"><h2>将退选 · ${plan.to_drop.length} 门</h2>`;
+      html += plan.to_drop.length
+        ? plan.to_drop.map((d) => `
+            <div class="diff-item drop">
+              <b>${esc(d.jxbmc)}</b> (${esc(d.kch_id)}) ${d.is_preset ? '<span class="mini-pill mini-conflict">已预置</span>' : ''}
+              <div class="muted">原因：${esc((d.reasons || []).join('；'))}</div>
+            </div>`).join('')
+        : `<div class="muted">无需退选任何课程</div>`;
+      html += `</div>`;
+
+      html += `<div class="diff-section"><h2>将抢入 · ${plan.to_enroll.length} 门</h2>`;
+      html += plan.to_enroll.length
+        ? plan.to_enroll.map((e) => {
+            const depTag = (e.blocked_by || []).length
+              ? '<span class="mini-pill mini-p-mid">退课后即时接力</span>'
+              : '<span class="mini-pill mini-p-high">独立并发抢入</span>';
+            return `
+              <div class="diff-item enroll">
+                <span class="desire-pill ${esc(e.desire)}">${esc(desireLabel(e.desire))}</span>
+                <b>${esc(e.jxbmc)}</b> (${esc(e.kch_id)}) · ${esc(e.teacher)}
+                ${depTag}
+                ${seatBadgeMarkup(e)}
+              </div>`;
+          }).join('')
+        : `<div class="muted">目标方案中的课程均已选上，无需新选。</div>`;
+      html += `</div>`;
+
+      previewBox.innerHTML = html;
+      const nothingToDo = plan.to_drop.length === 0 && plan.to_enroll.length === 0;
+      if (startBtn) startBtn.disabled = nothingToDo;
+      if (nowBtn) nowBtn.disabled = nothingToDo;
+    } catch (err) {
+      previewBox.innerHTML = `<div class="alert-box alert-danger" role="alert">预检失败：${esc(err.message)}</div>`;
+    }
+  }
+
+  function populateGrabConfig(preselectRank = null) {
+    const sel = document.getElementById('grab-arr-select');
+    const timeInput = document.getElementById('grab-target-time');
+    if (!sel) return;
+    if (!appState.arrangements.length) {
+      sel.innerHTML = '<option value="">暂无可用选课方案</option>';
+    } else {
+      sel.innerHTML = appState.arrangements
+        .map((a) => `<option value="${a.rank}">方案 #${a.rank} · 共 ${a.total_count} 门 · ${a.total_credits} 学分（特想 ${a.must_count}）</option>`)
+        .join('');
+      const targetRank = preselectRank ?? appState.grabSelectedRank ?? appState.previewRank ?? appState.arrangements[0].rank;
+      if (appState.arrangements.some((a) => a.rank === targetRank)) {
+        sel.value = String(targetRank);
+      }
+    }
+    if (timeInput && !timeInput.value) {
+      const portalStart = parsePortalTimeText(appState.portalStatus?.xkkssj);
+      if (portalStart && portalStart.getTime() > Date.now() + 5000) {
+        timeInput.value = toLocalDatetimeInputValue(portalStart);
+      } else {
+        const next = new Date(Date.now() + 60 * 1000);
+        next.setSeconds(0, 0);
+        timeInput.value = toLocalDatetimeInputValue(next);
+      }
+    }
+  }
+
+  function openGrabModal(preselectRank = null) {
+    populateGrabConfig(preselectRank);
+    if (isGrabActiveStatus(appState.grabStatus)) {
+      setGrabModalView(true);
+      renderGrabMonitor(appState.grabStatus);
+      startGrabPolling();
+    } else {
+      setGrabModalView(false);
+      loadGrabPreview();
+    }
+    openModal('modal-grab');
+  }
+
+  async function syncGrabClock() {
+    const info = document.getElementById('grab-clock-info');
+    const btn = document.getElementById('btn-grab-sync-clock');
+    if (btn) btn.disabled = true;
+    if (info) info.textContent = '正在校准教务服务器时间…';
+    try {
+      const res = await api().sync_portal_clock();
+      if (!res.ok) {
+        if (info) info.textContent = `校准失败：${res.error || '教务未就绪'}`;
+        return;
+      }
+      const off = res.offset_ms;
+      const offStr = off == null ? '未返回时间头' : `${off >= 0 ? '+' : ''}${off}ms`;
+      if (info) info.textContent = `RTT ${res.rtt_ms}ms · 服务器偏移 ${offStr}`;
+    } catch (err) {
+      if (info) info.textContent = `校准失败：${err.message}`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function startGrab(immediate = false) {
+    const sel = document.getElementById('grab-arr-select');
+    const rank = Number(sel?.value);
+    const arr = appState.arrangements.find((a) => a.rank === rank);
+    if (!arr) {
+      toast('请先选择一个目标选课方案', 'warn');
+      return;
+    }
+    const targetTimeIso = immediate ? '' : (document.getElementById('grab-target-time')?.value || '').trim();
+    if (!immediate && !targetTimeIso) {
+      toast('请先选择预订开抢时间', 'warn');
+      return;
+    }
+    const advanceMs = Number(document.getElementById('grab-advance-ms')?.value || 0) || 0;
+    const durationSec = Number(document.getElementById('grab-duration-sec')?.value || 300) || 300;
+    const concurrency = Number(document.getElementById('grab-concurrency')?.value || 4) || 4;
+    const dropUnmatched = Boolean(document.getElementById('grab-drop-unmatched')?.checked);
+    const rollbackOnFailure = Boolean(document.getElementById('grab-rollback')?.checked);
+
+    try {
+      const res = await api().start_round2_grab(
+        arr.jxb_ids,
+        targetTimeIso,
+        arr.rank,
+        advanceMs,
+        durationSec,
+        dropUnmatched,
+        rollbackOnFailure,
+        concurrency
+      );
+      if (!res.ok) {
+        toast(res.error || '启动抢课失败', 'err');
+        return;
+      }
+      appState.grabStatus = res.status;
+      grabPollSnapshotMs = Number(res.status?.remaining_ms || 0);
+      grabPollAtMono = Date.now();
+      setGrabModalView(true);
+      renderGrabMonitor(res.status);
+      renderRound2WorkflowBar();
+      startGrabPolling();
+      toast(immediate ? '已立即启动高速抢课！' : '定时抢课已就绪，请保持应用开启', 'ok');
+    } catch (err) {
+      toast(`启动抢课失败：${err.message}`, 'err');
+    }
+  }
+
+  function stopGrabPolling() {
+    if (grabPollTimer) {
+      clearInterval(grabPollTimer);
+      grabPollTimer = null;
+    }
+    if (grabCountdownTimer) {
+      clearInterval(grabCountdownTimer);
+      grabCountdownTimer = null;
+    }
+  }
+
+  function startGrabPolling() {
+    if (!grabPollTimer) {
+      grabPollTimer = setInterval(async () => {
+        try {
+          const res = await api().get_round2_grab_status();
+          if (!res?.ok || !res.status) return;
+          const prevActive = isGrabActiveStatus(appState.grabStatus);
+          appState.grabStatus = res.status;
+          grabPollSnapshotMs = Number(res.status.remaining_ms || 0);
+          grabPollAtMono = Date.now();
+          renderRound2WorkflowBar();
+          if (document.getElementById('modal-grab')?.open && appState.grabMonitorMode) {
+            renderGrabMonitor(res.status);
+          }
+          if (!isGrabActiveStatus(res.status)) {
+            stopGrabPolling();
+            if (prevActive) {
+              const latestState = await api().get_app_state();
+              applyAppState(latestState);
+              if (document.getElementById('modal-grab')?.open) {
+                setGrabModalView(true);
+                renderGrabMonitor(res.status);
+              }
+              const ok = res.status.summary?.ok;
+              toast(
+                res.status.status === 'cancelled'
+                  ? '抢课任务已停止'
+                  : ok ? '二轮抢课目标方案全部完成！' : '二轮抢课已结束，请查看详细结果',
+                ok ? 'ok' : 'warn'
+              );
+            }
+          }
+        } catch (_err) {
+          // Ignore transient poll errors
+        }
+      }, 300);
+    }
+    if (!grabCountdownTimer) {
+      grabCountdownTimer = setInterval(() => {
+        if (!isGrabActiveStatus(appState.grabStatus)) return;
+        const el = document.getElementById('grab-live-countdown');
+        if (el && appState.grabStatus.status === 'armed') {
+          const rem = Math.max(0, grabPollSnapshotMs - (Date.now() - grabPollAtMono));
+          el.textContent = formatCountdownMs(rem);
+        }
+        renderRound2WorkflowBar();
+      }, 100);
+    }
+  }
+
+  function renderGrabMonitor(st) {
+    if (!st) return;
+    const banner = document.getElementById('grab-live-banner');
+    const metrics = document.getElementById('grab-live-metrics');
+    const itemsBox = document.getElementById('grab-live-items');
+    const logsBox = document.getElementById('grab-live-logs');
+    const footerHint = document.getElementById('grab-footer-hint');
+    if (!banner || !metrics || !itemsBox || !logsBox) return;
+
+    const drops = st.drops || [];
+    const enrolls = st.enrolls || [];
+    const rollbacks = st.rollbacks || [];
+    const dropDone = drops.filter((d) => d.status === 'done').length;
+    const enrollDone = enrolls.filter((e) => e.status === 'done').length;
+
+    let bannerCls = 'state-armed';
+    let headline = '定时抢课待命中';
+    let subline = `目标方案 #${st.arrangement_rank || '-'} · 预定时间 ${st.target_time || '立即'}`;
+    let rightHtml = '';
+
+    if (st.status === 'armed') {
+      bannerCls = 'state-armed';
+      const rem = Math.max(0, grabPollSnapshotMs - (Date.now() - grabPollAtMono));
+      rightHtml = `<div id="grab-live-countdown" class="grab-countdown">${formatCountdownMs(rem)}</div>`;
+      if (footerHint) footerHint.textContent = '等待期间自动保持会话活跃，到点前 12 秒自动预热刷新教学班标识';
+    } else if (st.status === 'prewarming') {
+      bannerCls = 'state-running';
+      headline = '开抢前预热中…';
+      subline = '正在同步最新已选课表并预刷新教学班标识，即将零延迟触发';
+      rightHtml = '<span class="mini-pill mini-p-mid">预热就绪</span>';
+    } else if (st.status === 'running') {
+      const outage = st.health_state === 'outage_404' || st.health_state === 'congested' || st.health_state === 'rate_limited' || st.health_state === 'auth_warning';
+      bannerCls = outage ? 'state-outage' : 'state-running';
+      const healthLabel = {
+        healthy: '服务正常 · 全速并发执行中',
+        not_open: '尚未开放 · 高频探测等待放行',
+        outage_404: st.in_probe_mode
+          ? `网站 404 · 单探针抗压探测中（间隔 ${st.current_backoff_ms}ms）`
+          : '检测到网站 404 · 自动重试中',
+        congested: st.in_probe_mode
+          ? `极高并发拥堵 · 单探针保护中（间隔 ${st.current_backoff_ms}ms）`
+          : '教务高并发拥堵 · 自动重试中',
+        rate_limited: `触发 429 限流 · 自动退避中（间隔 ${st.current_backoff_ms}ms）`,
+        auth_warning: '警告：登录态疑似失效，请检查教务页！',
+      }[st.health_state] || '高速抢课执行中';
+      headline = healthLabel;
+      subline = `目标方案 #${st.arrangement_rank || '-'} · 恢复后将瞬时全速补齐剩余课程`;
+      rightHtml = `<span class="mini-pill ${outage ? 'mini-conflict' : 'mini-p-high'}">第 ${st.wave_count || 1} 轮</span>`;
+      if (footerHint) footerHint.textContent = `重试上限 ${st.max_duration_sec} 秒（结束后另需短时核验最终课表，≤ 6 秒）`;
+    } else if (st.status === 'cancelling') {
+      bannerCls = 'state-outage';
+      headline = '正在安全停止抢课任务…';
+      subline = '等待当前在途请求结束，旧任务退出前不会发起新提交';
+      rightHtml = '<span class="mini-pill mini-p-mid">停止中</span>';
+    } else if (st.status === 'verifying') {
+      bannerCls = 'state-running';
+      headline = '正在核验教务最终已选课表…';
+      subline = '独立最终核验阶段（限时 ≤ 6 秒），以教务实际已选课表为准';
+      rightHtml = '<span class="mini-pill mini-p-mid">核验中</span>';
+    } else if (st.status === 'completed') {
+      const ok = Boolean(st.summary?.ok);
+      const verified = st.summary?.verified !== false;
+      const grabSec = ((st.summary?.grab_elapsed_ms ?? st.summary?.total_elapsed_ms ?? 0) / 1000).toFixed(2);
+      const verifySec = ((st.summary?.verify_elapsed_ms ?? 0) / 1000).toFixed(2);
+      bannerCls = ok ? 'state-done' : 'state-outage';
+      if (!verified) {
+        headline = '抢课已结束，但最终课表核验失败（存在待核验项）';
+        subline = `执行阶段 ${grabSec}s · 核验阶段 ${verifySec}s（查询失败）· 请打开教务页核对实际选课结果`;
+        rightHtml = '<span class="mini-pill mini-p-mid">待核验</span>';
+        if (footerHint) footerHint.textContent = '因最终核验未成功，未覆盖本地已选状态，请手动刷新教务核对';
+      } else {
+        headline = ok ? '抢课完成 · 已核验目标方案全部生效！' : '抢课结束 · 已核验部分课程未成功（请查看下方明细）';
+        subline = `执行阶段 ${grabSec}s · 最终核验 ${verifySec}s · 共执行 ${st.wave_count || 0} 轮`;
+        rightHtml = `<span class="mini-pill ${ok ? 'mini-p-high' : 'mini-conflict'}">${ok ? '已核验全成功' : '部分完成'}</span>`;
+        if (footerHint) footerHint.textContent = '已按教务最终已选课表同步回本地课表';
+      }
+    } else if (st.status === 'cancelled') {
+      bannerCls = 'state-outage';
+      headline = '抢课任务已手动停止';
+      rightHtml = '<span class="mini-pill mini-p-na">已停止</span>';
+    } else if (st.status === 'failed') {
+      bannerCls = 'state-outage';
+      headline = `抢课任务异常中止：${st.error || '未知错误'}`;
+      rightHtml = '<span class="mini-pill mini-conflict">异常</span>';
+    }
+
+    banner.className = `grab-live-banner ${bannerCls}`;
+    banner.innerHTML = `
+      <div>
+        <div style="font-weight:750;font-size:0.9375rem">${esc(headline)}</div>
+        <div class="muted" style="color:inherit;opacity:0.85">${esc(subline)}</div>
+      </div>
+      ${rightHtml}
+    `;
+
+    metrics.innerHTML = `
+      <div class="grab-metric-box"><span>执行轮次</span><strong>${st.wave_count || 0}</strong></div>
+      <div class="grab-metric-box"><span>总请求数</span><strong>${st.total_requests || 0}</strong></div>
+      <div class="grab-metric-box"><span>404 / 拥堵</span><strong>${st.http_404_count || 0} / ${st.congestion_count || 0}</strong></div>
+      <div class="grab-metric-box"><span>退课进度</span><strong>${dropDone} / ${drops.length}</strong></div>
+      <div class="grab-metric-box"><span>选课进度</span><strong>${enrollDone} / ${enrolls.length}</strong></div>
+    `;
+
+    const statusPill = (status, attempts) => {
+      if (status === 'done') return '<span class="mini-pill mini-p-high">✅ 成功</span>';
+      if (status === 'unverified') return '<span class="mini-pill mini-p-mid">⚠ 待核验</span>';
+      if (status === 'failed_full') return '<span class="mini-pill mini-conflict">❌ 已满</span>';
+      if (status === 'failed_permanent') return '<span class="mini-pill mini-conflict">❌ 失败</span>';
+      return `<span class="mini-pill mini-p-mid">${attempts > 0 ? `↻ 重试中 (${attempts})` : '等待中'}</span>`;
+    };
+
+    const rowCls = (status) => status === 'done'
+      ? 'status-done'
+      : (status === 'failed_full' || status === 'failed_permanent' || status === 'unverified') ? 'status-fail' : '';
+
+    let itemsHtml = '';
+    if (drops.length) {
+      itemsHtml += `<div class="diff-section"><h2>退课任务（${dropDone}/${drops.length}）</h2>` + drops.map((d) => `
+        <div class="grab-item-row ${rowCls(d.status)}">
+          <div>
+            <b>${esc(d.name)}</b> <span class="muted">${esc(d.kch_id)}</span>
+            <div class="muted">${esc(d.last_msg || '')}${d.elapsed_ms ? ` · ${d.elapsed_ms}ms` : ''}</div>
+          </div>
+          ${statusPill(d.status, d.attempts)}
+        </div>`).join('') + `</div>`;
+    }
+    if (enrolls.length) {
+      itemsHtml += `<div class="diff-section"><h2>选课任务（${enrollDone}/${enrolls.length}）</h2>` + enrolls.map((e) => `
+        <div class="grab-item-row ${rowCls(e.status)}">
+          <div>
+            <span class="desire-pill ${esc(e.desire)}">${esc(desireLabel(e.desire))}</span>
+            <b>${esc(e.name)}</b> <span class="muted">${esc(e.kch_id)}</span>
+            <div class="muted">${esc(e.last_msg || '')}${e.elapsed_ms ? ` · ${e.elapsed_ms}ms` : ''}</div>
+          </div>
+          ${statusPill(e.status, e.attempts)}
+        </div>`).join('') + `</div>`;
+    }
+    if (rollbacks.length) {
+      itemsHtml += `<div class="diff-section"><h2>安全回滚（${rollbacks.filter((r) => r.ok).length}/${rollbacks.length}）</h2>` + rollbacks.map((r) => `
+        <div class="grab-item-row ${r.ok ? 'status-done' : 'status-fail'}">
+          <div><b>${esc(r.name)}</b> <span class="muted">${esc(r.msg)}</span></div>
+          <span class="mini-pill ${r.ok ? 'mini-p-high' : 'mini-conflict'}">${r.ok ? '✅ 已回滚' : '❌ 回滚失败'}</span>
+        </div>`).join('') + `</div>`;
+    }
+    itemsBox.innerHTML = itemsHtml || '<div class="muted">无需要变更的退选或选入条目。</div>';
+
+    const events = st.events || [];
+    logsBox.innerHTML = events.length
+      ? events.map((ev) => `
+          <div class="grab-log-line level-${esc(ev.level || 'info')}">
+            <span class="log-ts">[${esc(ev.ts)}]</span>
+            <span><b>${esc(ev.name)}</b> ${esc(ev.msg)}${ev.elapsed_ms ? ` (${ev.elapsed_ms}ms)` : ''}</span>
+          </div>`).join('')
+      : '<div class="muted">暂无日志。</div>';
+    logsBox.scrollTop = logsBox.scrollHeight;
+  }
+
+  // -------------------------
   // Modal Utilities & Events
   // -------------------------
   function openModal(id) {
@@ -1982,8 +2713,60 @@
       btn.addEventListener('click', async () => {
         const st = await api().set_mode(btn.dataset.mode);
         applyAppState(st);
-        toast(btn.dataset.mode === 'round2' ? '已切换至二轮选课模式（不生成排列建议）' : '已切换至一轮选课模式', 'ok');
+        toast(
+          btn.dataset.mode === 'round2'
+            ? '已切换至二轮选课模式：先导入已选课，筛选未满课并定时抢课'
+            : '已切换至一轮选课模式',
+          'ok'
+        );
       });
+    });
+
+    // Round 2 workflow bar actions
+    document.getElementById('btn-r2-import-selected')?.addEventListener('click', importAllSelectedCourses);
+    document.getElementById('btn-r2-open-import')?.addEventListener('click', () => {
+      document.getElementById('btn-open-import').click();
+    });
+    document.getElementById('btn-r2-open-grab')?.addEventListener('click', () => {
+      openGrabModal();
+    });
+
+    // Grab modal controls
+    document.getElementById('grab-arr-select')?.addEventListener('change', loadGrabPreview);
+    document.getElementById('grab-drop-unmatched')?.addEventListener('change', loadGrabPreview);
+    document.getElementById('btn-grab-refresh-preview')?.addEventListener('click', loadGrabPreview);
+    document.getElementById('btn-grab-sync-clock')?.addEventListener('click', syncGrabClock);
+    document.querySelectorAll('[data-grab-quick]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const timeInput = document.getElementById('grab-target-time');
+        if (!timeInput) return;
+        const kind = btn.dataset.grabQuick;
+        if (kind === 'portal-start') {
+          const parsed = parsePortalTimeText(appState.portalStatus?.xkkssj);
+          if (parsed) timeInput.value = toLocalDatetimeInputValue(parsed);
+        } else if (kind === 'next-hour') {
+          const d = new Date();
+          d.setMinutes(0, 0, 0);
+          d.setHours(d.getHours() + 1);
+          timeInput.value = toLocalDatetimeInputValue(d);
+        } else if (kind === 'plus-30s') {
+          timeInput.value = toLocalDatetimeInputValue(new Date(Date.now() + 30 * 1000));
+        }
+      });
+    });
+    document.getElementById('btn-grab-start')?.addEventListener('click', () => startGrab(false));
+    document.getElementById('btn-grab-now')?.addEventListener('click', () => startGrab(true));
+    document.getElementById('btn-grab-cancel')?.addEventListener('click', async () => {
+      const res = await api().cancel_round2_grab();
+      if (res?.status) {
+        appState.grabStatus = res.status;
+        renderGrabMonitor(res.status);
+        renderRound2WorkflowBar();
+      }
+    });
+    document.getElementById('btn-grab-back-config')?.addEventListener('click', () => {
+      setGrabModalView(false);
+      loadGrabPreview();
     });
 
     // Sidebar tabs
@@ -2005,19 +2788,27 @@
 
     document.getElementById('btn-refresh-bd').addEventListener('click', async () => {
       const btn = document.getElementById('btn-refresh-bd');
+      const label = document.getElementById('btn-refresh-bd-label');
+      const isRound2 = appState.mode === 'round2';
       btn.disabled = true;
-      btn.textContent = '↻ 采集中...';
+      if (label) label.textContent = isRound2 ? '刷新余量中...' : '采集中...';
       try {
-        const res = await api().refresh_pool_breakdowns(380);
+        const res = isRound2
+          ? await api().refresh_round2_seats(240)
+          : await api().refresh_pool_breakdowns(380);
         if (res.ok) {
           applyAppState(res.state);
-          toast(`已刷新 ${res.updated} 个教学班明细` + (res.failed.length ? `（${res.failed.length} 失败）` : ''), res.failed.length ? 'warn' : 'ok');
+          toast(
+            `已刷新 ${res.updated} 个教学班${isRound2 ? '余量' : '明细'}`
+            + (res.failed.length ? `（${res.failed.length} 失败）` : ''),
+            res.failed.length ? 'warn' : 'ok'
+          );
         } else {
           toast(res.error || '刷新失败', 'err');
         }
       } finally {
         btn.disabled = false;
-        btn.textContent = '↻ 刷新明细';
+        if (label) label.textContent = appState.mode === 'round2' ? '刷新余量' : '刷新明细';
       }
     });
 
@@ -2136,6 +2927,11 @@
       const ap = e.target.closest('.btn-arr-apply');
       if (ap) {
         openApplyPreview(Number(ap.dataset.rank));
+        return;
+      }
+      const gr = e.target.closest('.btn-arr-grab');
+      if (gr) {
+        openGrabModal(Number(gr.dataset.rank));
       }
     });
 
@@ -2163,6 +2959,13 @@
         const r = Number(applyBtn.dataset.diffApply);
         closeModal('modal-arr-diff');
         openApplyPreview(r);
+        return;
+      }
+      const grabBtn = e.target.closest('[data-diff-grab]');
+      if (grabBtn) {
+        const r = Number(grabBtn.dataset.diffGrab);
+        closeModal('modal-arr-diff');
+        openGrabModal(r);
       }
     });
     diffDialog.addEventListener('change', (e) => {
@@ -2307,11 +3110,11 @@
     ['imp', 'scan'].forEach((idPrefix) => {
       const clsPrefix = idPrefix === 'imp' ? 'live' : 'scan';
       document.getElementById(`${idPrefix}-check-all`).addEventListener('change', (e) => {
-        document.querySelectorAll(`.${clsPrefix}-chk`).forEach((c) => (c.checked = e.target.checked));
+        document.querySelectorAll(`.${clsPrefix}-chk:not(:disabled)`).forEach((c) => (c.checked = e.target.checked));
         updateImportSelectedCount();
       });
       document.getElementById(`${idPrefix}-batch-desire`).addEventListener('change', (e) => {
-        document.querySelectorAll(`.${clsPrefix}-desire`).forEach((s) => (s.value = e.target.value));
+        document.querySelectorAll(`.${clsPrefix}-desire:not(:disabled)`).forEach((s) => (s.value = e.target.value));
       });
     });
 
@@ -2324,7 +3127,7 @@
       const tab = activeImportTab();
       const prefix = tab === 'live-search' ? 'live' : 'scan';
       const sourceList = tab === 'live-search' ? appState.liveCandidates : appState.scanCandidates;
-      const checked = document.querySelectorAll(`.${prefix}-chk:checked`);
+      const checked = document.querySelectorAll(`.${prefix}-chk:checked:not(:disabled)`);
       if (!checked.length) {
         toast('请先勾选至少一个教学班', 'warn');
         return;
@@ -2342,9 +3145,14 @@
         }
       });
       const res = await api().import_courses(toImport);
-      applyAppState(res.state);
+      if (res.state) applyAppState(res.state);
+      if (!res.ok) {
+        toast(res.error || '导入失败', 'err');
+        return;
+      }
       closeModal('modal-import');
-      toast(`已成功导入 ${res.imported} 个教学班（仅预导入课表）`, 'ok');
+      const skippedHint = res.skipped_full ? `（已跳过 ${res.skipped_full} 个已满班）` : '';
+      toast(`已成功导入 ${res.imported} 个教学班${skippedHint}`, res.skipped_full ? 'warn' : 'ok');
     });
 
     // Manual add
@@ -2358,10 +3166,18 @@
         toast('请填写课程号、课程名称和上课时间', 'warn');
         return;
       }
+      const isRound2 = appState.mode === 'round2';
       const cap = parseInt(document.getElementById('man-cap').value || '0', 10) || 0;
       const preset = parseInt(document.getElementById('man-preset').value || '0', 10) || 0;
       const senior = parseInt(document.getElementById('man-senior').value || '0', 10) || 0;
       const plan = parseInt(document.getElementById('man-plan').value || '0', 10) || 0;
+      const enrolled = isRound2
+        ? (parseInt(document.getElementById('man-enrolled')?.value || '0', 10) || 0)
+        : (preset + senior + plan);
+      if (isRound2 && cap > 0 && enrolled >= cap) {
+        toast('二轮选课仅允许导入未满的教学班（当前已选人数需小于总名额）', 'warn');
+        return;
+      }
       const tier = manualTierOptions.querySelector('input:checked').value;
 
       const item = {
@@ -2373,11 +3189,11 @@
         credits: parseFloat(document.getElementById('man-credits').value || '0') || 0,
         schedule_text,
         capacity: cap,
-        ref_enrolled: preset + senior + plan,
+        ref_enrolled: enrolled,
         desire: document.getElementById('man-desire').value,
-        manual_preset: tier === 'preset',
-        manual_senior: tier === 'senior',
-        breakdown: {
+        manual_preset: !isRound2 && tier === 'preset',
+        manual_senior: !isRound2 && tier === 'senior',
+        breakdown: isRound2 ? null : {
           preset_count: preset,
           senior_count: senior,
           plan_count: plan,
@@ -2394,7 +3210,11 @@
         source: 'manual',
       };
       const res = await api().import_courses([item]);
-      applyAppState(res.state);
+      if (res.state) applyAppState(res.state);
+      if (!res.ok) {
+        toast(res.error || '导入失败', 'err');
+        return;
+      }
       document.getElementById('man-tier-plan').checked = true;
       closeModal('modal-import');
       toast(`已导入 ${item.jxbmc}`, 'ok');
@@ -2426,6 +3246,8 @@
       hasEarlyMorning,
       countEarlyMorningSlots,
       analyzeCandidateConflicts,
+      isCourseFull,
+      courseRemainingSeats,
       renderImportCandidates,
       renderLiveSearchCandidates,
       buildMultiArrangementDiff,
@@ -2433,6 +3255,7 @@
       toggleCompareRank,
       openArrDiffModal,
       renderArrDiffModal,
+      renderGrabMonitor,
     };
   }
 

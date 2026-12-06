@@ -60,7 +60,8 @@ class CourseStorage:
                     created_at TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT '',
                     manual_preset INTEGER NOT NULL DEFAULT 0,
-                    manual_senior INTEGER NOT NULL DEFAULT 0
+                    manual_senior INTEGER NOT NULL DEFAULT 0,
+                    is_enrolled INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS settings (
@@ -75,6 +76,8 @@ class CourseStorage:
                 conn.execute("ALTER TABLE courses ADD COLUMN manual_preset INTEGER NOT NULL DEFAULT 0")
             if "manual_senior" not in columns:
                 conn.execute("ALTER TABLE courses ADD COLUMN manual_senior INTEGER NOT NULL DEFAULT 0")
+            if "is_enrolled" not in columns:
+                conn.execute("ALTER TABLE courses ADD COLUMN is_enrolled INTEGER NOT NULL DEFAULT 0")
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self._lock, self._connect() as conn:
@@ -143,13 +146,15 @@ class CourseStorage:
                     teacher, teacher_title, teacher_id, schedule_text,
                     location, campus, college, remark, teaching_mode,
                     capacity, ref_enrolled, kklxdm, xkkz_id, cxbj, xxkbj,
-                    desire, breakdown_json, source, created_at, updated_at, manual_preset, manual_senior
+                    desire, breakdown_json, source, created_at, updated_at,
+                    manual_preset, manual_senior, is_enrolled
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?
                 )
                 ON CONFLICT(jxb_id) DO UPDATE SET
                     do_jxb_id = excluded.do_jxb_id,
@@ -179,7 +184,9 @@ class CourseStorage:
                     manual_preset = CASE WHEN excluded.manual_senior THEN 0
                                          ELSE MAX(courses.manual_preset, excluded.manual_preset) END,
                     manual_senior = CASE WHEN excluded.manual_preset THEN 0
-                                         ELSE MAX(courses.manual_senior, excluded.manual_senior) END
+                                         ELSE MAX(courses.manual_senior, excluded.manual_senior) END,
+                    is_enrolled = CASE WHEN excluded.is_enrolled THEN 1
+                                       ELSE courses.is_enrolled END
                 """,
                 (
                     course.jxb_id,
@@ -210,6 +217,7 @@ class CourseStorage:
                     updated_at,
                     int(course.manual_preset),
                     int(course.probability_tier == ProbabilityTier.SENIOR),
+                    int(course.is_enrolled),
                 ),
             )
 
@@ -275,6 +283,50 @@ class CourseStorage:
             )
             return cursor.rowcount > 0
 
+    def update_seat_info(
+        self,
+        jxb_id: str,
+        capacity: int,
+        ref_enrolled: int,
+        *,
+        do_jxb_id: str = "",
+        xkkz_id: str = "",
+        kklxdm: str = "",
+        clear_breakdown: bool = True,
+    ) -> bool:
+        now = _now_iso()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT do_jxb_id, xkkz_id, kklxdm, capacity, breakdown_json FROM courses WHERE jxb_id = ?",
+                (jxb_id,),
+            ).fetchone()
+            if not row:
+                return False
+            next_cap = int(capacity) if int(capacity or 0) > 0 else int(row["capacity"] or 0)
+            next_do = do_jxb_id or row["do_jxb_id"]
+            next_xkkz = xkkz_id or row["xkkz_id"]
+            next_kklx = kklxdm or row["kklxdm"]
+            next_bd = None if clear_breakdown else row["breakdown_json"]
+            cur = conn.execute(
+                """UPDATE courses
+                   SET capacity = ?, ref_enrolled = ?, do_jxb_id = ?, xkkz_id = ?,
+                       kklxdm = ?, breakdown_json = ?, updated_at = ?
+                   WHERE jxb_id = ?""",
+                (next_cap, max(0, int(ref_enrolled or 0)), next_do, next_xkkz, next_kklx, next_bd, now, jxb_id),
+            )
+            return cur.rowcount > 0
+
+    def mark_enrolled_jxb_ids(self, enrolled_ids: set[str]) -> None:
+        now = _now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE courses SET is_enrolled = 0, updated_at = ? WHERE is_enrolled != 0", (now,))
+            if enrolled_ids:
+                placeholders = ",".join("?" for _ in enrolled_ids)
+                conn.execute(
+                    f"UPDATE courses SET is_enrolled = 1, updated_at = ? WHERE jxb_id IN ({placeholders})",
+                    (now, *sorted(enrolled_ids)),
+                )
+
     def delete_course(self, jxb_id: str) -> bool:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM courses WHERE jxb_id = ?", (jxb_id,))
@@ -321,4 +373,5 @@ class CourseStorage:
             updated_at=row["updated_at"],
             manual_preset=bool(row["manual_preset"]),
             manual_senior=bool(row["manual_senior"]),
+            is_enrolled=bool(row["is_enrolled"]) if "is_enrolled" in row.keys() else False,
         )

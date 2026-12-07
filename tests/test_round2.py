@@ -54,10 +54,29 @@ def _course(
 def test_round2_import_selected_allows_full_and_blocks_full_candidates(tmp_path: Path):
     storage = CourseStorage(tmp_path / "r2_import.sqlite3")
     api = HelperAPI(storage=storage)
+    # Seed a Round 1 course to confirm Round 2 operations never leak into Round 1
+    api.import_courses(
+        [
+            {
+                "jxb_id": "R1_ONLY",
+                "kch_id": "K_R1",
+                "kcmc": "一轮专属课",
+                "jxbmc": "一轮专属课-01",
+                "schedule_text": "星期五第1-2节{1-16周}",
+                "capacity": 50,
+                "ref_enrolled": 65,
+                "source": "live_search",
+            }
+        ]
+    )
     api.set_mode("round2")
+    assert api.get_app_state()["courses"] == []
 
-    # Pre-existing course with MUST desire should preserve desire on selected sync
-    storage.upsert_course(_course("J_SEL_FULL", "K_SEL", "星期一第1-2节{1-16周}", desire="must", capacity=60, ref_enrolled=60))
+    # Pre-existing Round 2 course with MUST desire should preserve desire on selected sync
+    storage.upsert_course(
+        _course("J_SEL_FULL", "K_SEL", "星期一第1-2节{1-16周}", desire="must", capacity=60, ref_enrolled=72),
+        round_mode="round2",
+    )
 
     bridge = Mock()
     bridge.fetch_selected_courses.return_value = [
@@ -69,7 +88,7 @@ def test_round2_import_selected_allows_full_and_blocks_full_candidates(tmp_path:
             "jxbmc": "已选满员课-01",
             "schedule_text": "星期一第1-2节{1-16周}",
             "capacity": 60,
-            "ref_enrolled": 60,
+            "ref_enrolled": 75,
             "is_preset": True,
         }
     ]
@@ -81,10 +100,15 @@ def test_round2_import_selected_allows_full_and_blocks_full_candidates(tmp_path:
     [sel_course] = synced["state"]["courses"]
     assert sel_course["is_enrolled"] is True
     assert sel_course["desire"] == "must"
-    assert sel_course["is_full"] is True
+    # Imported already-selected courses default to not over-capacity / not full
+    assert sel_course["ref_enrolled"] == 60
+    assert sel_course["current_enrolled"] == 60
+    assert sel_course["remaining_seats"] == 0
+    assert sel_course["is_full"] is False
+    assert sel_course["breakdown"] is None
     assert synced["state"]["round2_selected_count"] == 1
     assert synced["state"]["round2_selected_synced_at"] != ""
-    # Already-enrolled full course IS included in Round 2 arrangements!
+    # Already-enrolled course IS included in Round 2 arrangements!
     assert len(synced["state"]["arrangements"]) == 1
     assert synced["state"]["arrangements"][0]["jxb_ids"] == ["J_SEL_FULL"]
 
@@ -135,6 +159,11 @@ def test_round2_import_selected_allows_full_and_blocks_full_candidates(tmp_path:
     assert mixed["skipped_full"] == 1
     ids = {c["jxb_id"] for c in mixed["state"]["courses"]}
     assert ids == {"J_SEL_FULL", "J_OPEN_CAND"}
+
+    # Switching back to Round 1 shows only the Round 1 pool untouched
+    r1_state = api.set_mode("round1")
+    assert [c["jxb_id"] for c in r1_state["courses"]] == ["R1_ONLY"]
+    assert r1_state["courses"][0]["ref_enrolled"] == 65
 
 
 def test_round2_recommender_orders_by_course_count_descending_without_probability():
@@ -193,7 +222,8 @@ def test_round2_refresh_seats_clears_stale_round1_breakdown(tmp_path: Path):
             ref_enrolled=120,
             breakdown=Breakdown(plan_count=120, total_real=120),
             source="live_search",
-        )
+        ),
+        round_mode="round2",
     )
     api = HelperAPI(storage)
     api.set_mode("round2")
@@ -494,7 +524,7 @@ def test_grab_engine_reconciles_timeout_and_rolls_back_when_replacement_is_full(
 
 def test_grab_engine_can_arm_and_cancel_before_target_time(tmp_path: Path):
     storage = CourseStorage(tmp_path / "cancel.sqlite3")
-    storage.upsert_course(_course("J1", "K1", "星期一第1-2节{1-16周}"))
+    storage.upsert_course(_course("J1", "K1", "星期一第1-2节{1-16周}"), round_mode="round2")
     api = HelperAPI(storage)
     bridge = Mock()
     bridge.fetch_selected_courses.return_value = []

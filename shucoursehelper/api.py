@@ -231,9 +231,13 @@ class HelperAPI:
         self._round2_grab_preview: tuple[list[str], bool, dict[str, Any]] | None = None
         self._grab_engine = Round2GrabEngine(
             get_bridge=lambda: self.bridge,
-            resolve_targets=self._get_apply_target_courses,
+            resolve_targets=lambda ids: self._get_apply_target_courses(ids, round_mode="round2"),
             on_complete=self._sync_enrolled_after_grab,
         )
+
+    def _current_mode(self) -> str:
+        mode = self.storage.get_setting("selection_mode", "round1")
+        return "round2" if mode == "round2" else "round1"
 
     def attach_portal(self, portal: Any) -> None:
         with self._busy_lock:
@@ -258,13 +262,12 @@ class HelperAPI:
         return self._build_app_state(strategy)
 
     def _build_app_state(self, strategy: ArrangementStrategy) -> dict[str, Any]:
-        mode = self.storage.get_setting("selection_mode", "round1")
-        if mode not in ("round1", "round2"):
-            mode = "round1"
-        courses = self.storage.list_courses()
+        mode = self._current_mode()
+        courses = self.storage.list_courses(round_mode=mode)
         is_round2 = mode == "round2"
         enriched = self._enrich_courses(courses, ignore_probability=is_round2)
         round2_skipped_full_count = 0
+        arrangements_by_strategy: dict[str, list[dict[str, Any]]] = {}
         if is_round2:
             eligible = [c for c in courses if c.is_enrolled or not c.is_full]
             round2_skipped_full_count = len(courses) - len(eligible)
@@ -274,10 +277,19 @@ class HelperAPI:
                     eligible, max_results=50, strategy=ArrangementStrategy.COURSE_COUNT
                 )
             ]
+            arrangements_by_strategy[ArrangementStrategy.COURSE_COUNT.value] = arrangements
         else:
-            arrangements = [
-                a.to_dict() for a in generate_arrangements(courses, max_results=50, strategy=strategy)
-            ]
+            for strat in (
+                ArrangementStrategy.BALANCED,
+                ArrangementStrategy.JOINT_PROBABILITY,
+                ArrangementStrategy.STABLE_COURSES,
+            ):
+                arrangements_by_strategy[strat.value] = [
+                    a.to_dict() for a in generate_arrangements(courses, max_results=50, strategy=strat)
+                ]
+            arrangements = arrangements_by_strategy[strategy.value]
+        selected_count = sum(1 for c in courses if c.is_enrolled)
+        selected_synced_at = self.storage.get_setting(f"{mode}_selected_synced_at", "")
         return {
             "mode": mode,
             "arrangement_strategy": strategy.value,
@@ -285,8 +297,11 @@ class HelperAPI:
             "portal_visible": self._portal_visible,
             "courses": enriched,
             "arrangements": arrangements,
+            "arrangements_by_strategy": arrangements_by_strategy,
+            "selected_count": selected_count,
+            "selected_synced_at": selected_synced_at,
             "round2_selected_synced_at": self.storage.get_setting("round2_selected_synced_at", ""),
-            "round2_selected_count": sum(1 for c in courses if c.is_enrolled),
+            "round2_selected_count": selected_count,
             "round2_skipped_full_count": round2_skipped_full_count,
             "grab_status": self._grab_engine.get_status(),
         }
@@ -451,11 +466,12 @@ class HelperAPI:
         return {}
 
     def _backfill_missing_capacities(
-        self, raw_items: list[dict[str, Any]], delay_s: float = 0.2
+        self, raw_items: list[dict[str, Any]], delay_s: float = 0.2, *, round_mode: str | None = None
     ) -> list[dict[str, Any]]:
         if not raw_items:
             return []
-        saved_by_id = {c.jxb_id: c for c in self.storage.list_courses()}
+        mode = round_mode or self._current_mode()
+        saved_by_id = {c.jxb_id: c for c in self.storage.list_courses(round_mode=mode)}
         meta_cache: dict[str, dict[str, dict[str, Any]]] = {}
         queried_codes = 0
         out: list[dict[str, Any]] = []
@@ -590,7 +606,8 @@ class HelperAPI:
                         break
                 next_start = now + delay_s
                 try:
-                    breakdown = Breakdown.from_dict(bridge.fetch_breakdown(kch_id, jxb_id))
+                    raw_bd = bridge.fetch_breakdown(kch_id, jxb_id)
+                    breakdown = Breakdown.from_dict(raw_bd) if isinstance(raw_bd, dict) else None
                 except Exception as exc:
                     message = str(exc)
                     if isinstance(exc, TimeoutError) or "超时" in message:
@@ -666,17 +683,28 @@ class HelperAPI:
         except Exception as exc:
             return {"ok": False, "error": str(exc), "selected": []}
 
-    def import_selected_courses(self, default_desire: str = "normal") -> dict[str, Any]:
-        """Step 1 of Round 2: import all currently selected courses directly from SHU."""
+    def import_selected_courses(
+        self, default_desire: str = "normal", fetch_breakdowns: bool = True, delay_ms: int = 240
+    ) -> dict[str, Any]:
+        """Import all currently selected courses directly from SHU into the active round pool."""
         if not self.bridge:
             return {"ok": False, "error": "教务页未就绪，请先进入教务并打开选课页面"}
+        mode = self._current_mode()
+        is_round2 = mode == "round2"
         try:
             raw_selected = [
                 {**item, "source": item.get("source") or "page_scan", "is_enrolled": True}
                 for item in self.bridge.fetch_selected_courses()
             ]
-            filled = self._backfill_missing_capacities(raw_selected)
-            existing_by_id = {c.jxb_id: c for c in self.storage.list_courses()}
+            filled = self._backfill_missing_capacities(raw_selected, round_mode=mode)
+            breakdown_warning = ""
+            if not is_round2 and fetch_breakdowns and filled:
+                bd_res = self.fetch_live_search_breakdowns(filled, delay_ms=delay_ms)
+                if bd_res.get("ok") and isinstance(bd_res.get("candidates"), list):
+                    filled = bd_res["candidates"]
+                    breakdown_warning = str(bd_res.get("warning") or "")
+
+            existing_by_id = {c.jxb_id: c for c in self.storage.list_courses(round_mode=mode)}
             enrolled_ids: set[str] = set()
             norm_desire = DesireLevel.coerce(default_desire).value
 
@@ -688,17 +716,28 @@ class HelperAPI:
                     course.kcmc = course.jxbmc
                 existing = existing_by_id.get(course.jxb_id)
                 course.desire = existing.desire if existing else norm_desire
+                if existing:
+                    course.manual_preset = existing.manual_preset
+                    course.manual_senior = existing.manual_senior
                 course.is_enrolled = True
-                self.storage.upsert_course(course)
+                if is_round2:
+                    course.breakdown = None
+                    if course.capacity > 0 and course.ref_enrolled > course.capacity:
+                        course.ref_enrolled = course.capacity
+                elif course.breakdown is None and existing and existing.breakdown is not None:
+                    course.breakdown = existing.breakdown
+                self.storage.upsert_course(course, round_mode=mode)
                 enrolled_ids.add(course.jxb_id)
 
-            self.storage.mark_enrolled_jxb_ids(enrolled_ids)
+            self.storage.mark_enrolled_jxb_ids(enrolled_ids, round_mode=mode)
             synced_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-            self.storage.set_setting("round2_selected_synced_at", synced_at)
+            self.storage.set_setting(f"{mode}_selected_synced_at", synced_at)
             return {
                 "ok": True,
+                "mode": mode,
                 "imported": len(enrolled_ids),
                 "synced_at": synced_at,
+                "warning": breakdown_warning,
                 "state": self.get_app_state(),
             }
         except Exception as exc:
@@ -709,17 +748,18 @@ class HelperAPI:
         if not self.bridge:
             return {"ok": False, "error": "教务页未就绪"}
 
-        # Best-effort sync of currently enrolled flags
+        # Best-effort sync of currently enrolled flags in Round 2 pool
         try:
             live_selected = self.bridge.fetch_selected_courses()
             if isinstance(live_selected, list):
                 self.storage.mark_enrolled_jxb_ids(
-                    {str(s.get("jxb_id") or "") for s in live_selected if s.get("jxb_id")}
+                    {str(s.get("jxb_id") or "") for s in live_selected if s.get("jxb_id")},
+                    round_mode="round2",
                 )
         except Exception:
             pass
 
-        courses = self.storage.list_courses()
+        courses = self.storage.list_courses(round_mode="round2")
         by_kch: dict[str, list[CourseClass]] = {}
         for c in courses:
             if not c.kch_id or not c.jxb_id or c.source in ("demo", "manual") or c.jxb_id.startswith("MANUAL_"):
@@ -746,6 +786,7 @@ class HelperAPI:
                         xkkz_id=str(live.get("xkkz_id") or ""),
                         kklxdm=str(live.get("kklxdm") or ""),
                         clear_breakdown=True,
+                        round_mode="round2",
                     )
                     updated += 1
             except Exception as exc:
@@ -764,7 +805,8 @@ class HelperAPI:
     def refresh_pool_breakdowns(self, delay_ms: int = 380) -> dict[str, Any]:
         if not self.bridge:
             return {"ok": False, "error": "教务页未就绪"}
-        courses = self.storage.list_courses()
+        mode = self._current_mode()
+        courses = self.storage.list_courses(round_mode=mode)
         delay_s = max(0.2, min(3.0, (delay_ms or 380) / 1000.0))
         meta_cache: dict[str, dict[str, dict[str, Any]]] = {}
         updated = 0
@@ -783,7 +825,7 @@ class HelperAPI:
                         for field in ("do_jxb_id", "campus", "college", "remark", "teaching_mode", "location"):
                             if not getattr(c, field, "") and live_meta.get(field):
                                 setattr(c, field, str(live_meta[field]))
-                        self.storage.upsert_course(c)
+                        self.storage.upsert_course(c, round_mode=mode)
 
                 bd_dict = self.bridge.fetch_breakdown(c.kch_id, c.jxb_id)
                 bd = Breakdown.from_dict(bd_dict)
@@ -793,6 +835,7 @@ class HelperAPI:
                         bd,
                         capacity=c.capacity if c.capacity > 0 else None,
                         ref_enrolled=c.ref_enrolled if c.capacity > 0 else None,
+                        round_mode=mode,
                     )
                     updated += 1
             except Exception as exc:
@@ -811,9 +854,9 @@ class HelperAPI:
     # Course Pool Management
     # -------------------------
     def import_courses(self, items: list[dict[str, Any]]) -> dict[str, Any]:
-        mode = self.storage.get_setting("selection_mode", "round1")
+        mode = self._current_mode()
         is_round2 = mode == "round2"
-        existing_by_id = {c.jxb_id: c for c in self.storage.list_courses()} if is_round2 else {}
+        existing_by_id = {c.jxb_id: c for c in self.storage.list_courses(round_mode=mode)} if is_round2 else {}
         imported = 0
         skipped_full = 0
 
@@ -827,10 +870,15 @@ class HelperAPI:
                 already_enrolled = course.is_enrolled or (
                     course.jxb_id in existing_by_id and existing_by_id[course.jxb_id].is_enrolled
                 )
-                if not already_enrolled and course.is_full:
+                if already_enrolled:
+                    course.is_enrolled = True
+                    course.breakdown = None
+                    if course.capacity > 0 and course.ref_enrolled > course.capacity:
+                        course.ref_enrolled = course.capacity
+                elif course.is_full:
                     skipped_full += 1
                     continue
-            self.storage.upsert_course(course)
+            self.storage.upsert_course(course, round_mode=mode)
             imported += 1
 
         if is_round2 and imported == 0 and skipped_full > 0:
@@ -849,13 +897,15 @@ class HelperAPI:
         }
 
     def update_desire(self, jxb_id: str, desire: str, sync_same_course: bool = False) -> dict[str, Any]:
-        ok = self.storage.update_desire(jxb_id, desire, sync_same_course=sync_same_course)
+        ok = self.storage.update_desire(
+            jxb_id, desire, sync_same_course=sync_same_course, round_mode=self._current_mode()
+        )
         return {"ok": ok, "state": self.get_app_state()}
 
     def update_manual_preset(self, jxb_id: str, manual_preset: bool) -> dict[str, Any]:
         if not isinstance(manual_preset, bool):
             return {"ok": False, "error": "预制状态无效"}
-        if not self.storage.update_manual_preset(jxb_id, manual_preset):
+        if not self.storage.update_manual_preset(jxb_id, manual_preset, round_mode=self._current_mode()):
             return {"ok": False, "error": "未找到该教学班"}
         return {"ok": True, "state": self.get_app_state()}
 
@@ -864,29 +914,35 @@ class HelperAPI:
             choice = ProbabilityTier(tier)
         except ValueError:
             return {"ok": False, "error": "概率估算档位无效"}
-        if not self.storage.update_probability_tier(jxb_id, choice):
+        if not self.storage.update_probability_tier(jxb_id, choice, round_mode=self._current_mode()):
             return {"ok": False, "error": "未找到该教学班"}
         return {"ok": True, "state": self.get_app_state()}
 
     def delete_course(self, jxb_id: str) -> dict[str, Any]:
-        ok = self.storage.delete_course(jxb_id)
+        ok = self.storage.delete_course(jxb_id, round_mode=self._current_mode())
         return {"ok": ok, "state": self.get_app_state()}
 
     def clear_courses(self) -> dict[str, Any]:
-        removed = self.storage.clear_courses()
+        removed = self.storage.clear_courses(round_mode=self._current_mode())
         return {"ok": True, "removed": removed, "state": self.get_app_state()}
 
     def load_demo_data(self) -> dict[str, Any]:
+        mode = self._current_mode()
         for c in build_demo_courses():
-            self.storage.upsert_course(c)
+            self.storage.upsert_course(c, round_mode=mode)
         return {"ok": True, "state": self.get_app_state()}
 
     # -------------------------
     # High-Availability One-Click Arrangement Apply
     # -------------------------
-    def _get_apply_target_courses(self, jxb_ids: list[str]) -> list[CourseClass]:
+    def _get_apply_target_courses(
+        self, jxb_ids: list[str], *, round_mode: str | None = None
+    ) -> list[CourseClass]:
+        mode = round_mode or self._current_mode()
         target_ids = set(jxb_ids)
-        targets = [course for course in self.storage.list_courses() if course.jxb_id in target_ids]
+        targets = [
+            course for course in self.storage.list_courses(round_mode=mode) if course.jxb_id in target_ids
+        ]
         if not targets or len(targets) != len(target_ids):
             raise ValueError("未找到该排列对应的全部课程，请刷新排列建议")
         if any(course.source == "demo" for course in targets):
@@ -1102,13 +1158,23 @@ class HelperAPI:
 
             # The validated live list is already current when there were no changes.
             final_selected = live_selected
+            final_verified = True
             if logs:
                 final_selected = []
+                final_verified = False
                 try:
                     final_selected = self.bridge.fetch_selected_courses()
+                    final_verified = isinstance(final_selected, list)
                 except Exception:
                     pass
                 self.reload_portal()
+
+            if final_verified and isinstance(final_selected, list):
+                mode = self._current_mode()
+                self.storage.mark_enrolled_jxb_ids(
+                    {str(s.get("jxb_id") or "") for s in final_selected if isinstance(s, dict) and s.get("jxb_id")},
+                    round_mode=mode,
+                )
 
             return {
                 "ok": (drop_failures == 0 and enroll_failures == 0),
@@ -1119,6 +1185,7 @@ class HelperAPI:
                 "kept_total": len(plan["keep"]),
                 "logs": logs,
                 "final_selected": final_selected,
+                "state": self.get_app_state(),
             }
         except Exception as exc:
             return {"ok": False, "error": str(exc), "logs": []}
@@ -1155,7 +1222,7 @@ class HelperAPI:
         if not self.bridge:
             return {"ok": False, "error": "教务页尚未就绪"}
         try:
-            target_courses = self._get_apply_target_courses(jxb_ids)
+            target_courses = self._get_apply_target_courses(jxb_ids, round_mode="round2")
             live_selected = self.bridge.fetch_selected_courses()
             plan = build_round2_grab_plan(
                 target_courses, live_selected, drop_unmatched=bool(drop_unmatched)
@@ -1229,7 +1296,7 @@ class HelperAPI:
 
     def _sync_enrolled_after_grab(self, final_selected: list[dict[str, Any]]) -> None:
         enrolled_ids = {str(s.get("jxb_id") or "") for s in final_selected if s.get("jxb_id")}
-        self.storage.mark_enrolled_jxb_ids(enrolled_ids)
+        self.storage.mark_enrolled_jxb_ids(enrolled_ids, round_mode="round2")
         synced_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         self.storage.set_setting("round2_selected_synced_at", synced_at)
         try:

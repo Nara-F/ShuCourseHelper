@@ -32,6 +32,7 @@
           </button>
           <button type="button" id="btn-toggle-portal" class="btn btn-secondary"><span id="portal-action-label">进入教务</span><span class="button-symbol" aria-hidden="true">→</span></button>
           <button id="btn-refresh-bd" class="btn btn-secondary" title="刷新已导入课程的实时人数明细"><span class="button-symbol" aria-hidden="true">↻</span><span id="btn-refresh-bd-label">刷新明细</span></button>
+          <button type="button" id="btn-import-selected" class="btn btn-secondary" title="一键同步并导入教务中当前已选的全部课程"><span id="btn-import-selected-label">导入已选</span></button>
           <button id="btn-open-import" class="btn btn-primary"><span class="button-symbol" aria-hidden="true">+</span>导入课程</button>
         </div>
       </div>
@@ -90,6 +91,11 @@
                   <div id="view-indicator" class="view-badge" role="status">全部预导入课程</div>
                 </div>
               </div>
+              <div class="tt-view-switch" role="group" aria-label="课表视图切换">
+                <button type="button" id="btn-view-all" class="tt-view-btn active" data-tt-view="all" aria-pressed="true">全部课程</button>
+                <button type="button" id="btn-view-enrolled" class="tt-view-btn" data-tt-view="enrolled" aria-pressed="false">目前课表 <span id="badge-tt-enrolled" class="count-badge">0</span></button>
+              </div>
+              <button id="btn-diff-enrolled" type="button" class="btn btn-xs btn-secondary hidden" title="将目前课表与推荐方案做 Diff 对比并预览">与方案 Diff</button>
               <button id="btn-open-diff-modal" type="button" class="btn btn-xs btn-secondary hidden">查看 Diff 明细</button>
               <button id="btn-exit-preview" class="btn btn-xs btn-warning hidden">退出预览</button>
             </div>
@@ -105,10 +111,10 @@
             <span><i class="swatch swatch-optional" aria-hidden="true"></i> 可灵活丢弃</span>
             <span><i class="swatch swatch-conflict" aria-hidden="true"></i> 时间重叠</span>
             <span><i class="swatch swatch-same-kch" aria-hidden="true"></i> 同课号</span>
-            <span class="round2-only-item hidden"><i class="swatch swatch-enrolled" aria-hidden="true"></i> 教务已选</span>
-            <span class="diff-legend-item hidden"><i class="swatch swatch-diff-common" aria-hidden="true"></i> 各方案共有</span>
-            <span class="diff-legend-item hidden"><i class="swatch swatch-diff-base" aria-hidden="true"></i> 基准方案独有</span>
-            <span class="diff-legend-item hidden"><i class="swatch swatch-diff-alt" aria-hidden="true"></i> 对比方案新增/换班</span>
+            <span id="legend-enrolled" class="enrolled-legend-item hidden"><i class="swatch swatch-enrolled" aria-hidden="true"></i> 教务已选</span>
+            <span class="diff-legend-item hidden"><i class="swatch swatch-diff-common" aria-hidden="true"></i> <span id="diff-legend-common">各方案共有</span></span>
+            <span class="diff-legend-item hidden"><i class="swatch swatch-diff-base" aria-hidden="true"></i> <span id="diff-legend-base">基准方案独有</span></span>
+            <span class="diff-legend-item hidden"><i class="swatch swatch-diff-alt" aria-hidden="true"></i> <span id="diff-legend-alt">对比方案新增/换班</span></span>
           </div>
 
           <div class="timetable-frame">
@@ -118,9 +124,12 @@
             <div id="timetable-empty" class="timetable-empty hidden">
               <div class="timetable-empty-card">
                 <span class="empty-calendar calendar-icon" aria-hidden="true"></span>
-                <h3>课表暂空</h3>
+                <h3 id="timetable-empty-title">课表暂空</h3>
                 <p id="timetable-empty-text">导入课程后，可在这里预览每周安排。</p>
-                <button id="btn-empty-import" class="btn btn-primary"><span class="button-symbol" aria-hidden="true">+</span>导入课程</button>
+                <div class="empty-actions">
+                  <button id="btn-empty-import-selected" type="button" class="btn btn-secondary hidden">一键导入已选课表</button>
+                  <button id="btn-empty-import" class="btn btn-primary"><span class="button-symbol" aria-hidden="true">+</span>导入课程</button>
+                </div>
               </div>
             </div>
           </div>
@@ -145,6 +154,7 @@
           </div>
           <div class="sidebar-tabs" id="sidebar-tabs" role="tablist" aria-label="选课方案与课程">
             <button id="tab-arrangements" class="tab-btn active" data-tab="arrangements" role="tab" aria-selected="true" aria-controls="pane-arrangements">排列建议 <span id="badge-arr-count" class="count-badge">0</span></button>
+            <button id="tab-enrolled" class="tab-btn" data-tab="enrolled" role="tab" aria-selected="false" aria-controls="pane-enrolled" tabindex="-1">目前课表 <span id="badge-enrolled-count" class="count-badge">0</span></button>
             <button id="tab-round2" class="tab-btn hidden" data-tab="round2" role="tab" aria-selected="false" aria-controls="pane-round2" tabindex="-1">余量概览</button>
             <button id="tab-pool" class="tab-btn" data-tab="pool" role="tab" aria-selected="false" aria-controls="pane-pool" tabindex="-1">已导入 <span id="badge-pool-count" class="count-badge">0</span></button>
           </div>
@@ -174,6 +184,11 @@
             </div>
             <div id="arr-compare-bar" class="arr-compare-bar hidden" role="region" aria-label="多方案对比"></div>
             <div id="arrangements-list" class="card-list"></div>
+          </div>
+
+          <div id="pane-enrolled" class="tab-pane" role="tabpanel" aria-labelledby="tab-enrolled" tabindex="0">
+            <div id="enrolled-summary-bar" class="enrolled-summary-bar"></div>
+            <div id="enrolled-list" class="card-list"></div>
           </div>
 
           <div id="pane-pool" class="tab-pane" role="tabpanel" aria-labelledby="tab-pool" tabindex="0">
@@ -400,7 +415,7 @@
     <div class="modal-header">
       <div>
         <h1 id="arr-diff-title">排列方案 Diff 预览</h1>
-        <p id="arr-diff-subtitle">横向对比多个候选方案的核心指标、同课号换班与课程增减。</p>
+        <p id="arr-diff-subtitle">支持跨推荐策略与「目前课表（已选）」横向对比核心指标、同课号换班与课程增减。</p>
       </div>
       <button class="icon-btn" data-close="modal-arr-diff" aria-label="关闭排列方案对比">×</button>
     </div>

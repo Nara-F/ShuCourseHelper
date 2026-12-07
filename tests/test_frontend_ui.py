@@ -91,6 +91,7 @@ sandbox.globalThis = sandbox.window;
 vm.runInNewContext(fs.readFileSync(payload.appJsPath, 'utf8'), sandbox);
 
 const hooks = sandbox.window.__SHU_TEST_HOOKS__;
+getEl('pool-desire-filter').value = 'ALL';
 hooks.applyAppState(payload.state);
 
 // 1) Test candidate conflict & early-8AM rendering + divider + ascending conflict order
@@ -363,7 +364,8 @@ def test_zero_capacity_renders_placeholder_without_slash_zero_and_preserves_save
             capacity=0,
             source="page_scan",
             breakdown=Breakdown(preset_count=38, plan_count=2, total_real=40),
-        )
+        ),
+        round_mode="round2",
     )
     api = HelperAPI(storage)
     state = api.set_mode("round2")
@@ -415,10 +417,11 @@ def test_round2_ui_hides_full_candidates_disables_full_checkbox_and_renders_grab
             jxbmc="已选课程-01",
             schedule_text="星期一第1-2节{1-16周}",
             capacity=60,
-            ref_enrolled=60,
+            ref_enrolled=68,
             is_enrolled=True,
             source="page_scan",
-        )
+        ),
+        round_mode="round2",
     )
     storage.upsert_course(
         CourseClass(
@@ -430,7 +433,8 @@ def test_round2_ui_hides_full_candidates_disables_full_checkbox_and_renders_grab
             capacity=80,
             ref_enrolled=70,
             source="live_search",
-        )
+        ),
+        round_mode="round2",
     )
     api = HelperAPI(storage)
     state = api.set_mode("round2")
@@ -438,7 +442,7 @@ def test_round2_ui_hides_full_candidates_disables_full_checkbox_and_renders_grab
     candidates = [
         {**_cand("C_FULL", "K_F", "星期三第5-6节{1-16周}"), "capacity": 50, "ref_enrolled": 50},
         {**_cand("C_OPEN", "K_O", "星期四第5-6节{1-16周}"), "capacity": 50, "ref_enrolled": 42},
-        {**_cand("R2_ENROLLED", "K_EN", "星期一第1-2节{1-16周}"), "capacity": 60, "ref_enrolled": 60, "is_enrolled": True},
+        {**_cand("R2_ENROLLED", "K_EN", "星期一第1-2节{1-16周}"), "capacity": 60, "ref_enrolled": 68, "is_enrolled": True},
     ]
 
     r2_harness = _NODE_HARNESS.replace(
@@ -471,6 +475,8 @@ process.stdout.write(JSON.stringify({
   shownHtml,
   arrHtml: getEl('arrangements-list').innerHTML,
   ttHtml: getEl('timetable-grid').innerHTML,
+  poolHtml: getEl('pool-list').innerHTML,
+  r2Html: getEl('round2-list').innerHTML,
   grabBanner: getEl('grab-live-banner').innerHTML,
   grabMetrics: getEl('grab-live-metrics').innerHTML,
 """,
@@ -513,6 +519,226 @@ process.stdout.write(JSON.stringify({
     assert "可选 2 门" in out["arrHtml"]
     assert "已选" in out["ttHtml"]
 
+    # Enrolled course defaults to non-over-capacity (clamped 60/60, never 68/60) and
+    # shows ONLY the 「已选」 badge in the same slot as remaining/over-capacity (no 已满/超容/余量)
+    for html_view in (out["ttHtml"], out["arrHtml"], out["poolHtml"], out["r2Html"], out["hiddenHtml"]):
+        assert "超容" not in html_view
+        assert "68/60" not in html_view
+        assert "已满" not in html_view
+    # Pool & Round2 cards place 「已选」 and 「余 10」 in the exact same top-right badge slot
+    assert '<span class="mini-pill mini-enrolled" title="教务当前已选">已选</span>' in out["poolHtml"]
+    assert '<span class="mini-pill mini-p-high" title="当前剩余名额">余 10</span>' in out["poolHtml"]
+    assert '<span class="metric-tag good">已选</span>' in out["r2Html"]
+    assert '<span class="metric-tag good">余 10</span>' in out["r2Html"]
+    assert out["r2Html"].count("已选</span>") == 1
+    # Import table row for R2_ENROLLED puts 「已选」 in the 6th column with no duplicate 教务已选 tag
+    assert "教务已选</span>" not in out["hiddenHtml"]
+    assert '<td class="imp-probability"><span class="mini-pill mini-enrolled" title="教务当前已选">已选</span></td>' in out["hiddenHtml"]
+
     # Grab monitor shows 404 single-probe status & telemetry
     assert "单探针抗压探测中" in out["grabBanner"]
     assert "4 / 4" in out["grabMetrics"]
+
+
+def test_current_timetable_view_and_cross_strategy_plus_enrolled_diff_preview(tmp_path: Path, node: str):
+    storage = CourseStorage(tmp_path / "cross_strat_diff.sqlite3")
+    # Enrolled course kept across all 3 strategies
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="EN_KEEP",
+            kch_id="K_KEEP",
+            kcmc="线代",
+            jxbmc="线代-01",
+            teacher="陈老师",
+            credits=3.0,
+            schedule_text="星期四第5-6节{1-16周}",
+            desire="must",
+            capacity=100,
+            breakdown=Breakdown(plan_count=100, senior_count=10, total_real=110),  # p = 90%
+            is_enrolled=True,
+        )
+    )
+    # Enrolled course that conflicts with Mon 1-2 candidates (so schemes drop/replace it)
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="EN_OLD",
+            kch_id="K_OLD",
+            kcmc="旧选修",
+            jxbmc="旧选修-01",
+            teacher="赵老师",
+            credits=2.0,
+            schedule_text="星期一第1-2节{1-16周}",
+            desire="optional",
+            capacity=100,
+            breakdown=Breakdown(plan_count=100, senior_count=50, total_real=150),  # p = 50%
+            is_enrolled=True,
+        )
+    )
+    # Wins in `balanced` (MUST desire)
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="CAND_MUST",
+            kch_id="K_MUST",
+            kcmc="操作系统",
+            jxbmc="操作系统-01",
+            teacher="刘老师",
+            credits=4.0,
+            schedule_text="星期一第1-2节{1-16周}",
+            desire="must",
+            capacity=100,
+            breakdown=Breakdown(plan_count=100, senior_count=60, total_real=160),  # p = 40%
+        )
+    )
+    # Wins in `joint_probability` (100% probability -> joint 90%)
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="CAND_HIGH_P",
+            kch_id="K_HIGH",
+            kcmc="概率导论",
+            jxbmc="概率导论-01",
+            teacher="孙老师",
+            credits=2.0,
+            schedule_text="星期一第1-2节{1-16周}",
+            desire="normal",
+            capacity=100,
+            breakdown=Breakdown(plan_count=80, total_real=80),  # p = 100%
+        )
+    )
+    # Two non-overlapping 85% courses on Mon 1 & Mon 2 -> 3 stable courses (>=80%), wins in `stable_courses`
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="CAND_STABLE_1",
+            kch_id="K_ST1",
+            kcmc="稳选课甲",
+            jxbmc="稳选课甲-01",
+            teacher="吴老师",
+            credits=1.0,
+            schedule_text="星期一第1节{1-16周}",
+            desire="optional",
+            capacity=100,
+            breakdown=Breakdown(plan_count=100, senior_count=15, total_real=115),  # p = 85%
+        )
+    )
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="CAND_STABLE_2",
+            kch_id="K_ST2",
+            kcmc="稳选课乙",
+            jxbmc="稳选课乙-01",
+            teacher="郑老师",
+            credits=1.0,
+            schedule_text="星期一第2节{1-16周}",
+            desire="optional",
+            capacity=100,
+            breakdown=Breakdown(plan_count=100, senior_count=15, total_real=115),  # p = 85%
+        )
+    )
+
+    api = HelperAPI(storage)
+    state = api.get_app_state()
+    by_strat = state["arrangements_by_strategy"]
+    assert set(by_strat["balanced"][0]["jxb_ids"]) == {"EN_KEEP", "CAND_MUST"}
+    assert set(by_strat["joint_probability"][0]["jxb_ids"]) == {"EN_KEEP", "CAND_HIGH_P"}
+    assert set(by_strat["stable_courses"][0]["jxb_ids"]) == {"EN_KEEP", "CAND_STABLE_1", "CAND_STABLE_2"}
+
+    harness = _NODE_HARNESS.replace(
+        "process.stdout.write(JSON.stringify({",
+        r"""
+// A) Switch to "目前课表" view
+hooks.appState.timetableView = 'enrolled';
+hooks.renderTimetable();
+hooks.renderEnrolledTab();
+const enrolledTtHtml = getEl('timetable-grid').innerHTML;
+const enrolledIndicator = getEl('view-indicator').textContent;
+const enrolledTabHtml = getEl('enrolled-list').innerHTML;
+const enrolledBadge = getEl('badge-tt-enrolled').textContent;
+
+// B) Cross-3-strategy Diff + timetable overlay
+hooks.openCrossStrategyDiff({ openDialog: true, previewOnTimetable: true });
+const crossSummary = getEl('arr-diff-summary').textContent;
+const crossModalHtml = getEl('arr-diff-body').innerHTML;
+const crossCtx = hooks.buildTimetableDiffContext();
+const crossRoles = Object.fromEntries([...crossCtx.metaByJxb.entries()].map(([k, v]) => [k, v.role]));
+
+// C) Diff against Currently Enrolled Timetable ("目前课表") + timetable overlay
+hooks.openEnrolledDiff(['balanced:1', 'joint_probability:1'], { openDialog: true, previewOnTimetable: true });
+const enDiffSummary = getEl('arr-diff-summary').textContent;
+const enDiffModalHtml = getEl('arr-diff-body').innerHTML;
+const enDiffTtHtml = getEl('timetable-grid').innerHTML;
+const enDiffCtx = hooks.buildTimetableDiffContext();
+const enDiffRoles = Object.fromEntries([...enDiffCtx.metaByJxb.entries()].map(([k, v]) => [k, { role: v.role, label: v.label }]));
+const enLegendBase = getEl('diff-legend-base').textContent;
+const enLegendCommon = getEl('diff-legend-common').textContent;
+
+process.stdout.write(JSON.stringify({
+  enrolledTtHtml,
+  enrolledIndicator,
+  enrolledTabHtml,
+  enrolledBadge,
+  crossSummary,
+  crossModalHtml,
+  crossRoles,
+  enDiffSummary,
+  enDiffModalHtml,
+  enDiffTtHtml,
+  enDiffRoles,
+  enLegendBase,
+  enLegendCommon,
+""",
+    )
+
+    completed = subprocess.run(
+        [node, "-e", harness],
+        input=json.dumps(
+            {
+                "appJsPath": str(APP_JS),
+                "state": state,
+                "candidates": [],
+                "excludeEarly": False,
+                "reduceConflict": False,
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    out = json.loads(completed.stdout)
+
+    # 1) "目前课表" shows ONLY enrolled courses
+    assert out["enrolledBadge"] == "2"
+    assert "目前课表（已选 2 门" in out["enrolledIndicator"]
+    assert 'data-jxb="EN_KEEP"' in out["enrolledTtHtml"]
+    assert 'data-jxb="EN_OLD"' in out["enrolledTtHtml"]
+    assert 'data-jxb="CAND_MUST"' not in out["enrolledTtHtml"]
+    assert 'data-jxb="CAND_HIGH_P"' not in out["enrolledTtHtml"]
+    assert "线代-01" in out["enrolledTabHtml"]
+    assert "旧选修-01" in out["enrolledTabHtml"]
+    assert "操作系统-01" not in out["enrolledTabHtml"]
+
+    # 2) Cross-3-strategy diff includes balanced, joint_probability, and stable_courses #1 simultaneously
+    assert "对比 3 个方案（基准 综合 #1）" in out["crossSummary"]
+    assert "综合 #1" in out["crossModalHtml"]
+    assert "全选 #1" in out["crossModalHtml"]
+    assert "稳选 #1" in out["crossModalHtml"]
+    assert out["crossRoles"] == {
+        "EN_KEEP": "common",
+        "CAND_MUST": "base",
+        "CAND_HIGH_P": "alt",
+        "CAND_STABLE_1": "alt",
+        "CAND_STABLE_2": "alt",
+    }
+
+    # 3) Enrolled timetable diff compares against "目前课表" as base & previews on timetable
+    assert "对比 3 个方案（基准 目前课表）" in out["enDiffSummary"]
+    assert "目前课表（已选）" in out["enDiffModalHtml"]
+    assert "将退选 旧选修-01" in out["enDiffModalHtml"]
+    assert "+ 新增" in out["enDiffModalHtml"]
+    assert out["enDiffRoles"]["EN_KEEP"] == {"role": "common", "label": "保留"}
+    assert out["enDiffRoles"]["EN_OLD"] == {"role": "base", "label": "仅目前课表"}
+    assert out["enDiffRoles"]["CAND_MUST"]["role"] == "alt"
+    assert out["enDiffRoles"]["CAND_HIGH_P"]["role"] == "alt"
+    assert 'data-jxb="EN_OLD"' in out["enDiffTtHtml"]
+    assert 'data-jxb="CAND_MUST"' in out["enDiffTtHtml"]
+    assert out["enLegendCommon"] == "保持不变（共有）"
+    assert out["enLegendBase"] == "仅目前课表（将退选）"

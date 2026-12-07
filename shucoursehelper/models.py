@@ -147,8 +147,13 @@ class CourseClass:
     @property
     def current_enrolled(self) -> int:
         if self.breakdown is not None:
-            return max(0, int(self.breakdown.total_real or 0))
-        return max(0, int(self.ref_enrolled or 0))
+            val = max(0, int(self.breakdown.total_real or 0))
+        else:
+            val = max(0, int(self.ref_enrolled or 0))
+        cap = int(self.capacity or 0)
+        if self.is_enrolled and cap > 0 and val > cap:
+            return cap
+        return val
 
     @property
     def remaining_seats(self) -> int | None:
@@ -159,6 +164,8 @@ class CourseClass:
 
     @property
     def is_full(self) -> bool:
+        if self.is_enrolled:
+            return False
         rem = self.remaining_seats
         return rem is not None and rem <= 0
 

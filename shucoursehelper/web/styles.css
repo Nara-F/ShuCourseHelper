@@ -1259,6 +1259,96 @@ input[type="checkbox"] { accent-color: var(--primary); inline-size: 15px; block-
   box-shadow: 0 0 0 2px var(--primary-ring);
 }
 .diff-plan-chip.active small { color: var(--primary-text); opacity: 0.85; }
+.diff-plan-chip.is-enrolled-chip {
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border-strong));
+  background: color-mix(in srgb, var(--primary-soft) 35%, var(--surface));
+}
+.diff-plan-chip.is-enrolled-chip.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: 0 0 0 2px var(--primary-ring);
+}
+.diff-strategy-groups {
+  display: grid;
+  gap: 8px;
+}
+.diff-strategy-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.diff-strategy-label {
+  flex: none;
+  min-inline-size: 92px;
+  padding-block-start: 6px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+.diff-quick-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tt-view-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface-alt);
+  gap: 2px;
+}
+.tt-view-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background-color 140ms, color 140ms, box-shadow 140ms;
+}
+.tt-view-btn:hover { color: var(--text); }
+.tt-view-btn.active {
+  background: var(--surface);
+  color: var(--primary-text);
+  box-shadow: var(--shadow-xs);
+}
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-block-start: 6px;
+}
+.enrolled-summary-bar {
+  display: grid;
+  gap: 8px;
+  margin-block-end: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--primary) 28%, var(--border));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--primary-soft) 45%, var(--surface));
+}
+.enrolled-summary-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.enrolled-summary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .diff-toolbar-options {
   display: flex;
   align-items: center;

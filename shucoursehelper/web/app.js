@@ -3,14 +3,23 @@
 
   const DAYS = ['星期一', '星期二', '星期三', '星期四', '星期五', '星期六', '星期日'];
   const PROBABILITY_TIER_LABELS = { plan: '培养方案', senior: '高年级', preset: '预制' };
+  const ROUND1_STRATEGIES = [
+    { key: 'balanced', label: '综合排序', shortLabel: '综合' },
+    { key: 'joint_probability', label: '全选概率最高', shortLabel: '全选' },
+    { key: 'stable_courses', label: '稳选更多', shortLabel: '稳选' },
+  ];
+  const ENROLLED_PLAN_ID = 'enrolled';
   const supportsPopover = 'popover' in HTMLElement.prototype;
 
   const appState = {
     mode: 'round1', // round1 | round2
     courses: [],
     arrangements: [],
+    arrangementsByStrategy: {},
     arrangementStrategy: null,
     stableProbabilityPercent: null,
+    selectedSyncedAt: '',
+    selectedCount: 0,
     round2SelectedSyncedAt: '',
     round2SelectedCount: 0,
     round2SkippedFullCount: 0,
@@ -18,8 +27,12 @@
     grabStatus: null,
     grabSelectedRank: null,
     grabMonitorMode: false,
-    previewRank: null, // null = show all pre-imported courses
-    compareRanks: [], // ranks selected for multi-arrangement diff
+    timetableView: 'all', // all | enrolled
+    previewPlanId: null,
+    previewRank: null, // null = show all / enrolled view
+    compareIds: [], // unified plan IDs ('enrolled' or '<strategy>:<rank>')
+    compareRanks: [], // ranks in active strategy (synced for backwards compat)
+    diffBaseId: null,
     diffBaseRank: null,
     diffOnlyChanges: false,
     diffPreviewActive: false,
@@ -90,8 +103,12 @@
 
   function courseEnrolledCount(c) {
     if (!c) return 0;
-    if (c.breakdown && c.breakdown.total_real != null) return Math.max(0, Number(c.breakdown.total_real) || 0);
-    return Math.max(0, Number(c.ref_enrolled) || 0);
+    const raw = (c.breakdown && c.breakdown.total_real != null)
+      ? Math.max(0, Number(c.breakdown.total_real) || 0)
+      : Math.max(0, Number(c.ref_enrolled) || 0);
+    const cap = Number(c.capacity || 0);
+    if (c.is_enrolled && cap > 0 && raw > cap) return cap;
+    return raw;
   }
 
   function courseRemainingSeats(c) {
@@ -101,26 +118,26 @@
   }
 
   function isCourseFull(c) {
+    if (c?.is_enrolled) return false;
     const rem = courseRemainingSeats(c);
     return rem !== null && rem <= 0;
   }
 
   function seatBadgeMarkup(c, { showEnrolled = false } = {}) {
-    const parts = [];
     if (showEnrolled && c?.is_enrolled) {
-      parts.push('<span class="mini-pill mini-enrolled" title="教务当前已选">已选</span>');
+      return '<span class="mini-pill mini-enrolled" title="教务当前已选">已选</span>';
     }
     const rem = courseRemainingSeats(c);
     if (rem === null) {
-      parts.push('<span class="mini-pill mini-p-na" title="课容量待补全">容量待补全</span>');
-    } else if (rem <= 0) {
-      parts.push(`<span class="mini-pill mini-conflict" title="当前已满">${rem < 0 ? `超容 ${Math.abs(rem)}` : '已满'}</span>`);
-    } else if (rem <= 3) {
-      parts.push(`<span class="mini-pill mini-p-mid" title="剩余名额紧张">余 ${rem}</span>`);
-    } else {
-      parts.push(`<span class="mini-pill mini-p-high" title="当前剩余名额">余 ${rem}</span>`);
+      return '<span class="mini-pill mini-p-na" title="课容量待补全">容量待补全</span>';
     }
-    return parts.join(' ');
+    if (rem <= 0) {
+      return `<span class="mini-pill mini-conflict" title="当前已满">${rem < 0 ? `超容 ${Math.abs(rem)}` : '已满'}</span>`;
+    }
+    if (rem <= 3) {
+      return `<span class="mini-pill mini-p-mid" title="剩余名额紧张">余 ${rem}</span>`;
+    }
+    return `<span class="mini-pill mini-p-high" title="当前剩余名额">余 ${rem}</span>`;
   }
 
   function formatCountdownMs(ms) {
@@ -160,25 +177,49 @@
       }).catch((err) => toast(`无法刷新排列建议。${err.message}`, 'err'));
       return;
     }
-    const preview = appState.arrangements.find((arr) => arr.rank === appState.previewRank);
-    const prevCompared = appState.compareRanks
-      .map((rank) => appState.arrangements.find((arr) => arr.rank === rank))
-      .filter(Boolean);
-    const prevDiffBase = appState.arrangements.find((arr) => arr.rank === appState.diffBaseRank);
+    const prevPreview = getActivePreviewPlan();
+    const prevCompared = getSelectedDiffPlans();
+    const prevDiffBase = resolveDiffPlan(getEffectiveDiffBaseId());
 
     const prevMode = appState.mode;
     appState.mode = st.mode || 'round1';
     appState.courses = st.courses || [];
     appState.arrangements = st.arrangements || [];
-    appState.arrangementStrategy = st.arrangement_strategy;
+    appState.arrangementStrategy = st.arrangement_strategy || 'balanced';
+    const activeStratKey = activeStrategyKey();
+    appState.arrangementsByStrategy = st.arrangements_by_strategy && typeof st.arrangements_by_strategy === 'object'
+      ? { ...st.arrangements_by_strategy }
+      : { [activeStratKey]: appState.arrangements };
+    if (!Array.isArray(appState.arrangementsByStrategy[activeStratKey])) {
+      appState.arrangementsByStrategy[activeStratKey] = appState.arrangements;
+    }
     appState.stableProbabilityPercent = st.stable_probability_percent;
+    appState.selectedSyncedAt = st.selected_synced_at || (appState.mode === 'round2' ? (st.round2_selected_synced_at || '') : '');
+    appState.selectedCount = Number(
+      st.selected_count ?? appState.courses.filter((c) => c.is_enrolled).length
+    );
     appState.round2SelectedSyncedAt = st.round2_selected_synced_at || '';
-    appState.round2SelectedCount = Number(st.round2_selected_count || 0);
+    appState.round2SelectedCount = Number(st.round2_selected_count ?? appState.selectedCount);
     appState.round2SkippedFullCount = Number(st.round2_skipped_full_count || 0);
     if (st.grab_status) {
       appState.grabStatus = st.grab_status;
       grabPollSnapshotMs = Number(st.grab_status.remaining_ms || 0);
       grabPollAtMono = Date.now();
+    }
+
+    if (prevMode !== appState.mode) {
+      appState.timetableView = 'all';
+      appState.previewPlanId = null;
+      appState.previewRank = null;
+      appState.compareIds = [];
+      appState.compareRanks = [];
+      appState.diffBaseId = null;
+      appState.diffBaseRank = null;
+      appState.diffPreviewActive = false;
+      appState.liveCandidates = [];
+      appState.scanCandidates = [];
+      const diffModal = document.getElementById('modal-arr-diff');
+      if (diffModal?.open) diffModal.close();
     }
 
     if (appState.mode === 'round2' && (prevMode !== 'round2' || !round2HideFullInitialized)) {
@@ -187,29 +228,36 @@
       round2HideFullInitialized = true;
     }
 
-    const findMatchingArrangement = (target) => {
-      if (!target) return null;
-      const ids = new Set(target.jxb_ids);
-      return appState.arrangements.find((arr) => arr.jxb_ids.length === ids.size
-        && arr.jxb_ids.every((id) => ids.has(id))) || null;
+    const remapPlanId = (oldPlan) => {
+      if (!oldPlan) return null;
+      if (oldPlan.isEnrolledPlan) {
+        return buildEnrolledPlan() ? ENROLLED_PLAN_ID : null;
+      }
+      const stratKey = oldPlan.strategy || activeStrategyKey();
+      const pool = getStrategyArrangements(stratKey);
+      const ids = new Set(oldPlan.jxb_ids || []);
+      const matched = pool.find((arr) => arr.jxb_ids.length === ids.size
+        && arr.jxb_ids.every((id) => ids.has(id)));
+      return matched ? makePlanId(stratKey, matched.rank) : null;
     };
 
-    if (preview) {
-      appState.previewRank = findMatchingArrangement(preview)?.rank ?? null;
+    if (prevMode === appState.mode && prevPreview) {
+      appState.previewPlanId = remapPlanId(prevPreview);
     }
-    if (prevCompared.length) {
+    if (prevMode === appState.mode && prevCompared.length) {
       const remapped = [];
-      for (const oldArr of prevCompared) {
-        const matched = findMatchingArrangement(oldArr);
-        if (matched && !remapped.includes(matched.rank)) remapped.push(matched.rank);
+      for (const oldPlan of prevCompared) {
+        const nextId = remapPlanId(oldPlan);
+        if (nextId && !remapped.includes(nextId)) remapped.push(nextId);
       }
-      appState.compareRanks = remapped;
-      const matchedBase = findMatchingArrangement(prevDiffBase);
-      appState.diffBaseRank = matchedBase && remapped.includes(matchedBase.rank)
-        ? matchedBase.rank
+      appState.compareIds = remapped;
+      const nextBaseId = remapPlanId(prevDiffBase);
+      appState.diffBaseId = nextBaseId && remapped.includes(nextBaseId)
+        ? nextBaseId
         : (remapped[0] ?? null);
     }
-    if (appState.compareRanks.length < 2) {
+    syncLegacyRankFields();
+    if (getSelectedDiffPlans().length < 2) {
       appState.diffPreviewActive = false;
     }
 
@@ -288,7 +336,9 @@
     });
     const secondRound = appState.mode === 'round2';
     document.getElementById('tab-arrangements').classList.remove('hidden');
+    document.getElementById('tab-enrolled')?.classList.remove('hidden');
     document.getElementById('tab-round2').classList.toggle('hidden', !secondRound);
+    document.getElementById('btn-import-selected')?.classList.toggle('hidden', secondRound);
     document.getElementById('round2-workflow-bar')?.classList.toggle('hidden', !secondRound);
     document.getElementById('arrangement-strategy')?.classList.toggle('hidden', secondRound);
     document.getElementById('round2-strategy-note')?.classList.toggle('hidden', !secondRound);
@@ -461,46 +511,240 @@
     };
   }
 
-  function getSelectedDiffArrangements() {
-    const byRank = new Map(appState.arrangements.map((arr) => [arr.rank, arr]));
-    return appState.compareRanks.map((rank) => byRank.get(rank)).filter(Boolean);
+  function activeStrategyKey() {
+    return appState.mode === 'round2' ? 'course_count' : (appState.arrangementStrategy || 'balanced');
   }
 
-  function getDiffBaseArrangement(selectedArrs) {
-    if (!selectedArrs.length) return null;
-    return selectedArrs.find((arr) => arr.rank === appState.diffBaseRank) || selectedArrs[0];
+  function makePlanId(strategyKey, rank) {
+    return `${strategyKey}:${rank}`;
+  }
+
+  function parsePlanId(planId) {
+    if (!planId || planId === ENROLLED_PLAN_ID) return { strategy: ENROLLED_PLAN_ID, rank: 0 };
+    const text = String(planId);
+    const sep = text.lastIndexOf(':');
+    if (sep < 0) return { strategy: activeStrategyKey(), rank: Number(text) || 0 };
+    return { strategy: text.slice(0, sep), rank: Number(text.slice(sep + 1)) || 0 };
+  }
+
+  function strategyMeta(strategyKey) {
+    if (strategyKey === ENROLLED_PLAN_ID) {
+      return { key: ENROLLED_PLAN_ID, label: '目前课表', shortLabel: '目前课表' };
+    }
+    return ROUND1_STRATEGIES.find((s) => s.key === strategyKey)
+      || { key: 'course_count', label: '二轮推荐', shortLabel: '二轮' };
+  }
+
+  function getEnrolledCourses() {
+    return appState.courses.filter((c) => Boolean(c.is_enrolled));
+  }
+
+  function getStrategyArrangements(strategyKey) {
+    const list = appState.arrangementsByStrategy?.[strategyKey];
+    if (Array.isArray(list)) return list;
+    return strategyKey === activeStrategyKey() ? appState.arrangements : [];
+  }
+
+  function buildEnrolledPlan() {
+    const enrolled = getEnrolledCourses();
+    if (!enrolled.length) return null;
+    const isRound2 = appState.mode === 'round2';
+    const stableThreshold = (Number(appState.stableProbabilityPercent || 80)) / 100;
+    let totalCredits = 0;
+    let mustCount = 0;
+    let normalCount = 0;
+    let optionalCount = 0;
+    let joint = 1.0;
+    let expected = 0.0;
+    let stableCount = 0;
+    let hasUnfetched = false;
+
+    for (const c of enrolled) {
+      totalCredits += Number(c.credits || 0);
+      if (c.desire === 'must') mustCount++;
+      else if (c.desire === 'optional') optionalCount++;
+      else normalCount++;
+      if (isRound2) {
+        expected += 1.0;
+        stableCount++;
+      } else {
+        const p = c.probability?.p;
+        if (p == null) {
+          hasUnfetched = true;
+          joint *= 0.5;
+          expected += 0.5;
+        } else {
+          joint *= p;
+          expected += p;
+          if (p >= stableThreshold) stableCount++;
+        }
+      }
+    }
+    const avgPercent = enrolled.length ? (expected / enrolled.length) * 100 : 0;
+    return {
+      diffId: ENROLLED_PLAN_ID,
+      id: ENROLLED_PLAN_ID,
+      strategy: ENROLLED_PLAN_ID,
+      rank: 0,
+      isEnrolledPlan: true,
+      jxb_ids: enrolled.map((c) => c.jxb_id),
+      courses: enrolled,
+      total_count: enrolled.length,
+      total_credits: Math.round(totalCredits * 10) / 10,
+      must_count: mustCount,
+      normal_count: normalCount,
+      optional_count: optionalCount,
+      joint_probability: isRound2 ? 1.0 : joint,
+      joint_percent: isRound2 ? 100.0 : Math.round(joint * 1000) / 10,
+      avg_percent: isRound2 ? 100.0 : Math.round(avgPercent * 10) / 10,
+      expected_courses: Math.round(expected * 100) / 100,
+      stable_count: stableCount,
+      has_unfetched: isRound2 ? false : hasUnfetched,
+    };
+  }
+
+  function wrapStrategyArrangement(arr, strategyKey) {
+    if (!arr) return null;
+    const diffId = makePlanId(strategyKey, arr.rank);
+    return {
+      ...arr,
+      diffId,
+      id: diffId,
+      strategy: strategyKey,
+      isEnrolledPlan: false,
+    };
+  }
+
+  function resolveDiffPlan(planId) {
+    if (!planId) return null;
+    if (planId === ENROLLED_PLAN_ID) return buildEnrolledPlan();
+    const { strategy, rank } = parsePlanId(planId);
+    const list = getStrategyArrangements(strategy);
+    const arr = list.find((a) => a.rank === rank);
+    return arr ? wrapStrategyArrangement(arr, strategy) : null;
+  }
+
+  function getEffectiveCompareIds() {
+    if (appState.compareIds.length) return appState.compareIds;
+    if (appState.compareRanks.length) {
+      const strat = activeStrategyKey();
+      return appState.compareRanks.map((r) => makePlanId(strat, r));
+    }
+    return [];
+  }
+
+  function getEffectiveDiffBaseId() {
+    if (appState.diffBaseId) return appState.diffBaseId;
+    if (appState.diffBaseRank != null) {
+      return makePlanId(activeStrategyKey(), appState.diffBaseRank);
+    }
+    return null;
+  }
+
+  function syncLegacyRankFields() {
+    const activeStrat = activeStrategyKey();
+    appState.compareRanks = appState.compareIds
+      .filter((id) => id !== ENROLLED_PLAN_ID && parsePlanId(id).strategy === activeStrat)
+      .map((id) => parsePlanId(id).rank);
+    if (appState.diffBaseId && appState.diffBaseId !== ENROLLED_PLAN_ID && parsePlanId(appState.diffBaseId).strategy === activeStrat) {
+      appState.diffBaseRank = parsePlanId(appState.diffBaseId).rank;
+    } else {
+      appState.diffBaseRank = null;
+    }
+    if (appState.previewPlanId && appState.previewPlanId !== ENROLLED_PLAN_ID && parsePlanId(appState.previewPlanId).strategy === activeStrat) {
+      appState.previewRank = parsePlanId(appState.previewPlanId).rank;
+    } else if (!appState.previewPlanId) {
+      appState.previewRank = null;
+    }
+  }
+
+  function getActivePreviewPlan() {
+    if (appState.previewPlanId) return resolveDiffPlan(appState.previewPlanId);
+    if (appState.previewRank != null) {
+      return resolveDiffPlan(makePlanId(activeStrategyKey(), appState.previewRank));
+    }
+    return null;
+  }
+
+  function getSelectedDiffPlans() {
+    const ids = getEffectiveCompareIds();
+    const seen = new Set();
+    const result = [];
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      const plan = resolveDiffPlan(id);
+      if (plan) {
+        seen.add(id);
+        result.push(plan);
+      }
+    }
+    return result;
+  }
+
+  function getSelectedDiffArrangements() {
+    return getSelectedDiffPlans();
+  }
+
+  function getDiffBaseArrangement(selectedPlans) {
+    if (!selectedPlans.length) return null;
+    const baseId = getEffectiveDiffBaseId();
+    return selectedPlans.find((p) => p.diffId === baseId) || selectedPlans[0];
+  }
+
+  function isCrossStrategySelection(selectedPlans) {
+    if (appState.mode === 'round2') return false;
+    const strategies = new Set(selectedPlans.filter((p) => !p.isEnrolledPlan).map((p) => p.strategy));
+    if (strategies.size > 1) return true;
+    const activeStrat = activeStrategyKey();
+    return [...strategies].some((s) => s !== activeStrat);
+  }
+
+  function formatPlanLabel(plan, selectedPlans = [], { withPrefix = false, full = false } = {}) {
+    if (!plan) return '';
+    if (plan.isEnrolledPlan) return full ? '目前课表（已选）' : '目前课表';
+    const cross = withPrefix || isCrossStrategySelection(selectedPlans);
+    if (cross && appState.mode !== 'round2') {
+      return `${strategyMeta(plan.strategy).shortLabel} #${plan.rank}`;
+    }
+    return full ? `方案 #${plan.rank}` : `#${plan.rank}`;
   }
 
   function buildTimetableDiffContext() {
     if (!appState.diffPreviewActive) return null;
-    const selected = getSelectedDiffArrangements();
+    const selected = getSelectedDiffPlans();
     if (selected.length < 2) return null;
     const base = getDiffBaseArrangement(selected);
     const plansByJxb = new Map();
-    for (const arr of selected) {
-      for (const jxbId of arr.jxb_ids) {
+    for (const plan of selected) {
+      for (const jxbId of plan.jxb_ids) {
         if (!plansByJxb.has(jxbId)) plansByJxb.set(jxbId, []);
-        plansByJxb.get(jxbId).push(arr.rank);
+        plansByJxb.get(jxbId).push(plan);
       }
     }
     const metaByJxb = new Map();
     let commonCount = 0;
     let diffCount = 0;
-    for (const [jxbId, ranks] of plansByJxb.entries()) {
+    for (const [jxbId, plans] of plansByJxb.entries()) {
+      const planIds = plans.map((p) => p.diffId);
+      const ranks = plans.map((p) => p.rank);
       let role = 'alt';
-      let label = ranks.map((r) => `+#${r}`).join(' ');
-      if (ranks.length === selected.length) {
+      let label = plans.map((p) => `+${formatPlanLabel(p, selected)}`).join(' ');
+      if (plans.length === selected.length) {
         role = 'common';
-        label = '共有';
+        label = base.isEnrolledPlan ? '保留' : '共有';
         commonCount++;
-      } else if (ranks.includes(base.rank)) {
+      } else if (planIds.includes(base.diffId)) {
         role = 'base';
-        label = ranks.length === 1 ? `仅 #${base.rank}` : ranks.map((r) => `#${r}`).join(' ');
+        if (plans.length === 1) {
+          label = base.isEnrolledPlan ? '仅目前课表' : `仅 ${formatPlanLabel(base, selected)}`;
+        } else {
+          label = plans.map((p) => formatPlanLabel(p, selected)).join(' ');
+        }
         diffCount++;
       } else {
         diffCount++;
       }
-      metaByJxb.set(jxbId, { ranks, role, label });
+      metaByJxb.set(jxbId, { ranks, planIds, role, label });
     }
     return { selected, base, metaByJxb, commonCount, diffCount };
   }
@@ -569,6 +813,7 @@
             <span class="tt-stack-course-meta">${esc(course.teacher || '未知教师')} · ${esc(times.join(' / '))}</span>
             <span class="tt-stack-course-tags">
               ${diffMeta ? `<span class="mini-pill mini-diff-${esc(diffMeta.role)}">${esc(diffMeta.label)}</span>` : ''}
+              ${!isRound2 && course.is_enrolled ? '<span class="mini-pill mini-enrolled">已选</span>' : ''}
               <span class="desire-pill ${esc(course.desire)}">${desireLabel(course.desire)}</span>
               ${!diffCtx && entries.some((ev) => ev.hasRealTimeConflict) ? '<span class="mini-pill mini-conflict">重叠</span>' : ''}
               ${entries.some((ev) => ev.hasSplitWeekShare) ? '<span class="mini-pill mini-split">错周</span>' : ''}
@@ -617,30 +862,66 @@
     const openDiffBtn = document.getElementById('btn-open-diff-modal');
 
     const diffCtx = buildTimetableDiffContext();
-    const preview = diffCtx ? null : appState.arrangements.find((arr) => arr.rank === appState.previewRank);
+    const preview = diffCtx ? null : getActivePreviewPlan();
+    const enrolledCourses = getEnrolledCourses();
+    const enrolledViewActive = !diffCtx && !preview && appState.timetableView === 'enrolled';
     const visibleCourses = diffCtx
       ? appState.courses.filter((course) => diffCtx.metaByJxb.has(course.jxb_id))
       : preview
         ? appState.courses.filter((course) => preview.jxb_ids.includes(course.jxb_id))
-        : appState.courses;
+        : enrolledViewActive
+          ? enrolledCourses
+          : appState.courses;
+
+    const ttEnrolledBadge = document.getElementById('badge-tt-enrolled');
+    if (ttEnrolledBadge) ttEnrolledBadge.textContent = String(enrolledCourses.length);
+    const btnViewAll = document.getElementById('btn-view-all');
+    const btnViewEnrolled = document.getElementById('btn-view-enrolled');
+    if (btnViewAll && btnViewEnrolled) {
+      const allActive = !diffCtx && !preview && appState.timetableView !== 'enrolled';
+      btnViewAll.classList.toggle('active', allActive);
+      btnViewAll.setAttribute('aria-pressed', String(allActive));
+      btnViewEnrolled.classList.toggle('active', enrolledViewActive);
+      btnViewEnrolled.setAttribute('aria-pressed', String(enrolledViewActive));
+    }
 
     if (diffCtx) {
-      const ranksText = diffCtx.selected.map((arr) => `#${arr.rank}`).join(' vs ');
-      viewBadge.textContent = `对比预览 ${ranksText} · 基准 #${diffCtx.base.rank} · 共有 ${diffCtx.commonCount} 门 · 差异 ${diffCtx.diffCount} 班`;
+      const namesText = diffCtx.selected.map((p) => formatPlanLabel(p, diffCtx.selected)).join(' vs ');
+      const baseText = formatPlanLabel(diffCtx.base, diffCtx.selected);
+      viewBadge.textContent = `对比预览 ${namesText} · 基准 ${baseText} · 共有 ${diffCtx.commonCount} 门 · 差异 ${diffCtx.diffCount} 班`;
     } else if (preview) {
+      const label = formatPlanLabel(preview, [preview], { full: true });
       viewBadge.textContent = appState.mode === 'round2'
-        ? `二轮预览 #${preview.rank} · ${preview.total_count} 门 · ${preview.total_credits} 学分`
-        : `预览排列 #${preview.rank} · ${preview.total_count} 门 · ${preview.total_credits} 学分 · 联合概率 ${preview.joint_percent}%`;
+        ? `二轮预览 ${label} · ${preview.total_count} 门 · ${preview.total_credits} 学分`
+        : `预览 ${label} · ${preview.total_count} 门 · ${preview.total_credits} 学分 · 联合概率 ${preview.joint_percent}%`;
+    } else if (enrolledViewActive) {
+      const credits = Math.round(enrolledCourses.reduce((acc, c) => acc + Number(c.credits || 0), 0) * 10) / 10;
+      viewBadge.textContent = `目前课表（已选 ${enrolledCourses.length} 门 · ${credits} 学分）`;
     } else {
       viewBadge.textContent = appState.mode === 'round2' ? '二轮 · 全部已导入课程' : '全部预导入课程';
     }
     const isPreviewing = Boolean(diffCtx || preview);
-    viewBadge.classList.toggle('previewing', isPreviewing);
+    viewBadge.classList.toggle('previewing', isPreviewing || enrolledViewActive);
     exitBtn.classList.toggle('hidden', !isPreviewing);
     openDiffBtn.classList.toggle('hidden', !diffCtx);
+    const diffEnrolledBtn = document.getElementById('btn-diff-enrolled');
+    if (diffEnrolledBtn) {
+      diffEnrolledBtn.classList.toggle('hidden', Boolean(diffCtx) || !enrolledCourses.length || !appState.arrangements.length);
+    }
+    const enrolledLegend = document.getElementById('legend-enrolled');
+    if (enrolledLegend) {
+      enrolledLegend.classList.toggle('hidden', !enrolledCourses.length && appState.mode !== 'round2');
+    }
     document.querySelectorAll('.diff-legend-item').forEach((el) => {
       el.classList.toggle('hidden', !diffCtx);
     });
+    const diffCommonLbl = document.getElementById('diff-legend-common');
+    const diffBaseLbl = document.getElementById('diff-legend-base');
+    if (diffCommonLbl && diffBaseLbl) {
+      const enrolledAsBase = Boolean(diffCtx?.base?.isEnrolledPlan);
+      diffCommonLbl.textContent = enrolledAsBase ? '保持不变（共有）' : '各方案共有';
+      diffBaseLbl.textContent = enrolledAsBase ? '仅目前课表（将退选）' : '基准方案独有';
+    }
     document.getElementById('btn-clear-all').disabled = !appState.courses.length;
 
     const kchCounts = new Map();
@@ -675,9 +956,20 @@
 
     const hasScheduledClasses = Object.values(dayEvents).some((events) => events.length);
     document.getElementById('timetable-empty').classList.toggle('hidden', hasScheduledClasses);
-    document.getElementById('timetable-empty-text').textContent = visibleCourses.length
-      ? '当前课程没有可显示的上课时间。' : '导入课程后，可在这里预览每周安排。';
-    document.getElementById('btn-empty-import').classList.toggle('hidden', visibleCourses.length > 0);
+    const emptyTitle = document.getElementById('timetable-empty-title');
+    const emptyImportSelectedBtn = document.getElementById('btn-empty-import-selected');
+    if (enrolledViewActive && !visibleCourses.length) {
+      if (emptyTitle) emptyTitle.textContent = '尚未导入目前课表';
+      document.getElementById('timetable-empty-text').textContent = '点击下方「一键导入已选课表」同步教务当前已选课程，即可单独查看并与推荐方案做 Diff 对比。';
+      document.getElementById('btn-empty-import').classList.add('hidden');
+      emptyImportSelectedBtn?.classList.remove('hidden');
+    } else {
+      if (emptyTitle) emptyTitle.textContent = '课表暂空';
+      document.getElementById('timetable-empty-text').textContent = visibleCourses.length
+        ? '当前课程没有可显示的上课时间。' : '导入课程后，可在这里预览每周安排。';
+      document.getElementById('btn-empty-import').classList.toggle('hidden', visibleCourses.length > 0);
+      emptyImportSelectedBtn?.classList.toggle('hidden', visibleCourses.length > 0);
+    }
 
     let html = `<div class="tt-corner">节次</div>`;
     for (let d = 0; d < 7; d++) {
@@ -724,6 +1016,9 @@
         if (appState.mode === 'round2') {
           badges.push(seatBadgeMarkup(c, { showEnrolled: true }));
         } else {
+          if (c.is_enrolled) {
+            badges.push('<span class="mini-pill mini-enrolled" title="教务当前已选">已选</span>');
+          }
           badges.push(`<span class="mini-pill ${pBadgeClass(prob?.p)}" title="选上概率">${pText(prob)}</span>`);
         }
         if (isSameKch) {
@@ -744,7 +1039,7 @@
                title="${esc(c.jxbmc)} | ${esc(c.teacher)} | ${esc(ev.slot.raw)}">
             <span class="tt-card-title">${c.desire === 'must' ? '★ ' : ''}${esc(c.kcmc || c.jxbmc)}${esc(suffix)}</span>
             <span class="tt-card-meta">${esc(c.teacher || '未知教师')} · ${esc(ev.slot.week_label || '')}</span>
-            <span class="tt-card-meta">${esc(c.campus || '')} ${c.breakdown ? `实${c.breakdown.total_real}/${capText(c.capacity)}` : `${c.ref_enrolled}/${capText(c.capacity)}`}</span>
+            <span class="tt-card-meta">${esc(c.campus || '')} ${c.breakdown ? `实${c.breakdown.total_real}/${capText(c.capacity)}` : `${courseEnrolledCount(c)}/${capText(c.capacity)}`}</span>
             <span class="tt-card-badges">${badges.join('')}</span>
           </button>
         `;
@@ -762,11 +1057,97 @@
   // -------------------------
   function renderSidebar() {
     document.getElementById('badge-arr-count').textContent = String(appState.arrangements.length);
+    const enrolledBadge = document.getElementById('badge-enrolled-count');
+    if (enrolledBadge) enrolledBadge.textContent = String(getEnrolledCourses().length);
     document.getElementById('badge-pool-count').textContent = String(appState.courses.length);
     renderArrangementStrategy();
     renderArrangements();
+    renderEnrolledTab();
     renderPool();
     renderRound2();
+  }
+
+  function renderEnrolledTab() {
+    const summaryBar = document.getElementById('enrolled-summary-bar');
+    const listBox = document.getElementById('enrolled-list');
+    if (!summaryBar || !listBox) return;
+
+    const enrolled = getEnrolledCourses();
+    const isRound2 = appState.mode === 'round2';
+    const totalCredits = Math.round(enrolled.reduce((acc, c) => acc + Number(c.credits || 0), 0) * 10) / 10;
+    const syncTime = appState.selectedSyncedAt ? ` · 同步于 ${appState.selectedSyncedAt.slice(11, 19)}` : '';
+    const viewingEnrolled = !appState.diffPreviewActive && !getActivePreviewPlan() && appState.timetableView === 'enrolled';
+
+    summaryBar.innerHTML = `
+      <div class="enrolled-summary-head">
+        <div>
+          <strong>目前课表（教务已选）</strong>
+          <div class="muted">${enrolled.length} 门 · ${totalCredits} 学分${esc(syncTime)}</div>
+        </div>
+      </div>
+      <div class="enrolled-summary-actions">
+        <button type="button" class="btn btn-xs btn-secondary" data-enrolled-sync>↻ 同步已选</button>
+        <button type="button" class="btn btn-xs ${viewingEnrolled ? 'btn-warning' : 'btn-secondary'}" data-enrolled-toggle-tt>
+          ${viewingEnrolled ? '显示全部课表' : '仅看目前课表'}
+        </button>
+        <button type="button" class="btn btn-xs btn-primary" data-enrolled-diff ${enrolled.length && appState.arrangements.length ? '' : 'disabled'}>
+          与方案 Diff
+        </button>
+      </div>
+    `;
+
+    if (!enrolled.length) {
+      listBox.innerHTML = `
+        <div class="empty-state">
+          <strong>暂无已同步的目前课表</strong>
+          点击上方「↻ 同步已选」一键导入教务中当前已选的全部课程，支持单独查看课表并与推荐方案进行 Diff 预览。
+        </div>`;
+      return;
+    }
+
+    listBox.innerHTML = enrolled
+      .map((c) => {
+        const pr = c.probability;
+        const cur = courseEnrolledCount(c);
+        const rightBadge = isRound2
+          ? seatBadgeMarkup(c, { showEnrolled: true })
+          : `<div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end">
+               <span class="mini-pill mini-enrolled">已选</span>
+               <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>
+             </div>`;
+        const metaLine = isRound2
+          ? `教务已选 · 人数 ${cur}/${capText(c.capacity)}`
+          : c.breakdown
+            ? `实时 ${c.breakdown.total_real}/${capText(c.capacity)}（预${c.breakdown.preset_count} 培${c.breakdown.plan_count} 高${c.breakdown.senior_count} 其${c.breakdown.other_count}）`
+            : `参考 ${c.ref_enrolled}/${capText(c.capacity)}（可点顶部刷新明细）`;
+        return `
+          <div class="pool-card desire-${esc(c.desire)}">
+            <div class="pool-head">
+              <div>
+                <div class="pool-title">${esc(c.jxbmc)}</div>
+                <div class="muted">${esc(c.kch_id)} · ${c.credits} 学分 · ${esc(c.teacher)} ${esc(c.teacher_title)} · ${esc(c.campus)}</div>
+              </div>
+              ${rightBadge}
+            </div>
+            <div class="pool-meta">
+              <div>${esc((c.schedule_text || '未解析时间').replace(/\n/g, ' / '))}</div>
+              <div>${esc(metaLine)}</div>
+            </div>
+            <div class="pool-foot">
+              <select class="select pool-desire-sel" data-jxb="${esc(c.jxb_id)}" aria-label="${esc(c.jxbmc)}的想要程度">
+                <option value="must" ${c.desire === 'must' ? 'selected' : ''}>★ 特别想要</option>
+                <option value="normal" ${c.desire === 'normal' ? 'selected' : ''}>一般（默认）</option>
+                <option value="optional" ${c.desire === 'optional' ? 'selected' : ''}>可灵活丢弃</option>
+              </select>
+              <div style="display:flex;gap:5px">
+                <button class="btn btn-xs btn-secondary btn-pool-detail" data-jxb="${esc(c.jxb_id)}">详情</button>
+                <button class="btn btn-xs btn-ghost-danger btn-pool-del" data-jxb="${esc(c.jxb_id)}">删除</button>
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
   }
 
   function renderArrangementStrategy() {
@@ -807,23 +1188,40 @@
     }
   }
 
+  function hasCrossStrategyOptions() {
+    if (appState.mode === 'round2') return false;
+    let nonEmpty = 0;
+    for (const s of ROUND1_STRATEGIES) {
+      if (getStrategyArrangements(s.key).length > 0) nonEmpty++;
+    }
+    return nonEmpty >= 2;
+  }
+
   function renderArrCompareBar() {
     const bar = document.getElementById('arr-compare-bar');
     if (!bar) return;
-    if (appState.arrangements.length < 2) {
+    const enrolledPlan = buildEnrolledPlan();
+    const canCross = hasCrossStrategyOptions();
+    const selected = getSelectedDiffPlans();
+    const canCompare = appState.arrangements.length >= 2
+      || (Boolean(enrolledPlan) && appState.arrangements.length >= 1)
+      || selected.length >= 1;
+    if (!canCompare) {
       bar.classList.add('hidden');
       bar.innerHTML = '';
       return;
     }
     bar.classList.remove('hidden');
-    const selected = getSelectedDiffArrangements();
     if (selected.length === 0) {
       bar.classList.remove('is-active');
+      const hasTwo = appState.arrangements.length >= 2;
       const hasThree = appState.arrangements.length >= 3;
       bar.innerHTML = `
         <span class="arr-compare-hint">多方案 Diff 对比</span>
         <div class="arr-compare-btns">
-          <button type="button" class="btn btn-xs btn-secondary" data-quick-diff="2">对比 #1 / #2</button>
+          ${enrolledPlan && appState.arrangements.length ? '<button type="button" class="btn btn-xs btn-secondary" data-diff-enrolled>对比目前课表</button>' : ''}
+          ${canCross ? '<button type="button" class="btn btn-xs btn-secondary" data-diff-cross-strategies>跨3策略 #1</button>' : ''}
+          ${hasTwo ? '<button type="button" class="btn btn-xs btn-ghost" data-quick-diff="2">#1 / #2</button>' : ''}
           ${hasThree ? '<button type="button" class="btn btn-xs btn-ghost" data-quick-diff="3">前 3 方案</button>' : ''}
         </div>
       `;
@@ -831,18 +1229,21 @@
     }
     if (selected.length === 1) {
       bar.classList.add('is-active');
+      const only = selected[0];
+      const onlyLabel = formatPlanLabel(only, selected);
       bar.innerHTML = `
-        <span class="arr-compare-hint">已选 <b>#${selected[0].rank}</b>，再点其他方案「+ 对比」</span>
+        <span class="arr-compare-hint">已选 <b>${esc(onlyLabel)}</b>，可继续在本策略或其他策略中点「+ 对比」</span>
         <div class="arr-compare-btns">
+          ${enrolledPlan && !only.isEnrolledPlan ? '<button type="button" class="btn btn-xs btn-secondary" data-diff-enrolled>对比目前课表</button>' : ''}
           <button type="button" class="btn btn-xs btn-ghost" data-clear-diff>取消</button>
         </div>
       `;
       return;
     }
     bar.classList.add('is-active');
-    const ranksLabel = selected.map((a) => `#${a.rank}`).join('、');
+    const labelsText = selected.map((p) => formatPlanLabel(p, selected)).join('、');
     bar.innerHTML = `
-      <span class="arr-compare-hint">对比 <b>${selected.length}</b> 个方案（${ranksLabel}）</span>
+      <span class="arr-compare-hint">对比 <b>${selected.length}</b> 个方案（${esc(labelsText)}）</span>
       <div class="arr-compare-btns">
         <button type="button" class="btn btn-xs btn-primary" data-open-diff>Diff 预览</button>
         <button type="button" class="btn btn-xs ${appState.diffPreviewActive ? 'btn-warning' : 'btn-secondary'}" data-toggle-tt-diff aria-pressed="${appState.diffPreviewActive}">
@@ -853,28 +1254,37 @@
     `;
   }
 
-  function toggleCompareRank(rank) {
-    const idx = appState.compareRanks.indexOf(rank);
+  function toggleComparePlan(planId) {
+    if (!planId) return;
+    if (!appState.compareIds.length && appState.compareRanks.length) {
+      appState.compareIds = getEffectiveCompareIds();
+      appState.diffBaseId = getEffectiveDiffBaseId();
+    }
+    const idx = appState.compareIds.indexOf(planId);
     if (idx >= 0) {
-      appState.compareRanks.splice(idx, 1);
-      if (appState.diffBaseRank === rank) {
-        appState.diffBaseRank = appState.compareRanks[0] ?? null;
+      appState.compareIds.splice(idx, 1);
+      if (appState.diffBaseId === planId) {
+        appState.diffBaseId = appState.compareIds[0] ?? null;
       }
-      if (appState.compareRanks.length < 2 && appState.diffPreviewActive) {
+      if (appState.compareIds.length < 2 && appState.diffPreviewActive) {
         appState.diffPreviewActive = false;
       }
     } else {
-      appState.compareRanks.push(rank);
-      appState.compareRanks.sort((a, b) => a - b);
-      if (!appState.diffBaseRank || !appState.compareRanks.includes(appState.diffBaseRank)) {
-        appState.diffBaseRank = appState.compareRanks[0];
+      appState.compareIds.push(planId);
+      if (!appState.diffBaseId || !appState.compareIds.includes(appState.diffBaseId)) {
+        appState.diffBaseId = appState.compareIds[0];
       }
     }
+    syncLegacyRankFields();
     renderTimetable();
     renderArrangements();
     if (document.getElementById('modal-arr-diff')?.open) {
       renderArrDiffModal();
     }
+  }
+
+  function toggleCompareRank(rank) {
+    toggleComparePlan(makePlanId(activeStrategyKey(), rank));
   }
 
   function formatSignedDelta(delta, decimals = 1, suffix = '', invertGood = false) {
@@ -886,12 +1296,17 @@
     return `<span class="diff-delta ${cls}">${sign}${absText}${suffix}</span>`;
   }
 
+  function planDiffKey(plan) {
+    return plan?.diffId ?? plan?.rank;
+  }
+
   function buildMultiArrangementDiff(selectedArrs, baseArr) {
     const poolByJxb = new Map(appState.courses.map((c) => [c.jxb_id, c]));
     const desireWeight = { must: 2, normal: 1, optional: 0 };
     const groupMap = new Map();
 
     for (const arr of selectedArrs) {
+      const pKey = planDiffKey(arr);
       for (const rawCourse of arr.courses) {
         const enriched = poolByJxb.get(rawCourse.jxb_id) || rawCourse;
         const course = { ...enriched, probability: rawCourse.probability || enriched.probability };
@@ -910,7 +1325,7 @@
         if ((desireWeight[course.desire] ?? 1) > (desireWeight[group.desire] ?? 1)) {
           group.desire = course.desire;
         }
-        group.byRank.set(arr.rank, course);
+        group.byRank.set(pKey, course);
       }
     }
 
@@ -948,12 +1363,13 @@
 
     const earlyCounts = new Map();
     for (const arr of selectedArrs) {
+      const pKey = planDiffKey(arr);
       let count = 0;
       for (const rawCourse of arr.courses) {
         const enriched = poolByJxb.get(rawCourse.jxb_id) || rawCourse;
         count += countEarlyMorningSlots(enriched);
       }
-      earlyCounts.set(arr.rank, count);
+      earlyCounts.set(pKey, count);
     }
 
     return {
@@ -963,18 +1379,90 @@
       presenceCount,
       earlyCounts,
       baseRank: baseArr.rank,
+      baseKey: planDiffKey(baseArr),
     };
   }
 
-  function openArrDiffModal(initialCount = 0) {
-    if (appState.arrangements.length < 2) {
-      toast('至少需要 2 个排列方案才能对比差异', 'warn');
+  function openCrossStrategyDiff({ openDialog = true, previewOnTimetable = false } = {}) {
+    if (appState.mode === 'round2') {
+      openArrDiffModal(2);
       return;
     }
-    if (initialCount >= 2 || appState.compareRanks.length < 2) {
+    const ids = [];
+    for (const s of ROUND1_STRATEGIES) {
+      const list = getStrategyArrangements(s.key);
+      if (list.length) ids.push(makePlanId(s.key, list[0].rank));
+    }
+    if (ids.length < 2) {
+      toast('至少需要 2 个策略方案才能跨策略对比', 'warn');
+      return;
+    }
+    appState.compareIds = ids;
+    appState.diffBaseId = ids[0];
+    syncLegacyRankFields();
+    if (previewOnTimetable) {
+      appState.previewPlanId = null;
+      appState.previewRank = null;
+      appState.diffPreviewActive = true;
+    }
+    renderArrangements();
+    renderTimetable();
+    if (openDialog) {
+      renderArrDiffModal();
+      openModal('modal-arr-diff');
+    }
+  }
+
+  function openEnrolledDiff(targetPlanIds = null, { openDialog = true, previewOnTimetable = false } = {}) {
+    const enrolledPlan = buildEnrolledPlan();
+    if (!enrolledPlan) {
+      toast('尚未导入教务已选课表，请先点击「导入已选」', 'warn');
+      return;
+    }
+    let targets = Array.isArray(targetPlanIds) && targetPlanIds.length
+      ? targetPlanIds.filter((id) => id && id !== ENROLLED_PLAN_ID)
+      : getSelectedDiffPlans().filter((p) => !p.isEnrolledPlan).map((p) => p.diffId);
+    if (!targets.length && appState.arrangements.length) {
+      targets = [makePlanId(activeStrategyKey(), appState.arrangements[0].rank)];
+    }
+    if (!targets.length) {
+      toast('暂无可对比的推荐方案，请先导入候选课程', 'warn');
+      return;
+    }
+    appState.compareIds = [ENROLLED_PLAN_ID, ...new Set(targets)];
+    appState.diffBaseId = ENROLLED_PLAN_ID;
+    syncLegacyRankFields();
+    if (previewOnTimetable) {
+      appState.previewPlanId = null;
+      appState.previewRank = null;
+      appState.diffPreviewActive = true;
+    }
+    renderArrangements();
+    renderTimetable();
+    if (openDialog) {
+      renderArrDiffModal();
+      openModal('modal-arr-diff');
+    }
+  }
+
+  function openArrDiffModal(initialCount = 0) {
+    const enrolledPlan = buildEnrolledPlan();
+    const totalAvailable = appState.arrangements.length + (enrolledPlan ? 1 : 0);
+    if (totalAvailable < 2) {
+      toast('至少需要 2 个方案（或已选课表 + 推荐方案）才能对比差异', 'warn');
+      return;
+    }
+    const existing = getSelectedDiffPlans();
+    if (initialCount >= 2 || existing.length < 2) {
+      const strat = activeStrategyKey();
       const targetCount = Math.max(2, initialCount || 2);
-      appState.compareRanks = appState.arrangements.slice(0, targetCount).map((a) => a.rank);
-      appState.diffBaseRank = appState.compareRanks[0];
+      const ids = appState.arrangements.slice(0, targetCount).map((a) => makePlanId(strat, a.rank));
+      if (ids.length < 2 && enrolledPlan) {
+        ids.unshift(ENROLLED_PLAN_ID);
+      }
+      appState.compareIds = ids;
+      appState.diffBaseId = ids[0] ?? null;
+      syncLegacyRankFields();
       renderArrangements();
       renderTimetable();
     }
@@ -989,52 +1477,145 @@
     if (!body) return;
 
     const isRound2 = appState.mode === 'round2';
-    const selected = getSelectedDiffArrangements();
-    const maxChipRank = Math.max(12, ...appState.compareRanks);
-    const pickerArrs = appState.arrangements.filter((a) => a.rank <= maxChipRank);
-    const chipsHtml = pickerArrs.map((arr) => {
-      const active = appState.compareRanks.includes(arr.rank);
-      const isBase = active && selected.length >= 2 && getDiffBaseArrangement(selected)?.rank === arr.rank;
+    const selected = getSelectedDiffPlans();
+    const selectedIds = new Set(selected.map((p) => p.diffId));
+    const enrolledPlan = buildEnrolledPlan();
+    const base = selected.length >= 2 ? getDiffBaseArrangement(selected) : null;
+    const baseId = base?.diffId ?? null;
+
+    const renderPlanChip = (plan, { showStrategyPrefix = false } = {}) => {
+      const active = selectedIds.has(plan.diffId);
+      const isBase = active && baseId === plan.diffId;
+      const chipText = plan.isEnrolledPlan
+        ? `目前课表（已选）${isBase ? ' · 基准' : ''}`
+        : `${showStrategyPrefix ? `${strategyMeta(plan.strategy).shortLabel} ` : ''}#${plan.rank}${isBase ? ' · 基准' : ''}`;
+      const subText = isRound2
+        ? `${plan.total_count}门 · ${plan.total_credits}学分`
+        : plan.isEnrolledPlan
+          ? `${plan.total_count}门 · ${plan.total_credits}学分`
+          : `${plan.total_count}门 · ${plan.joint_percent.toFixed(0)}%`;
+      const legacyAttr = !plan.isEnrolledPlan && plan.strategy === activeStrategyKey()
+        ? ` data-diff-chip="${plan.rank}"`
+        : '';
       return `
-        <button type="button" class="diff-plan-chip ${active ? 'active' : ''}" data-diff-chip="${arr.rank}" aria-pressed="${active}">
-          <span>#${arr.rank}${isBase ? ' · 基准' : ''}</span>
-          <small>${isRound2 ? `${arr.total_count}门 · ${arr.total_credits}学分` : `${arr.total_count}门 · ${arr.joint_percent.toFixed(0)}%`}</small>
+        <button type="button" class="diff-plan-chip ${plan.isEnrolledPlan ? 'is-enrolled-chip' : ''} ${active ? 'active' : ''}" data-diff-plan-id="${esc(plan.diffId)}"${legacyAttr} aria-pressed="${active}">
+          <span>${esc(chipText)}</span>
+          <small>${esc(subText)}</small>
         </button>
       `;
-    }).join('');
+    };
+
+    const enrolledRowHtml = `
+      <div class="diff-strategy-row">
+        <span class="diff-strategy-label">目前课表</span>
+        <div class="diff-chip-row" role="group" aria-label="目前课表（已选）">
+          ${enrolledPlan
+            ? renderPlanChip(enrolledPlan)
+            : '<span class="muted" style="padding-top:6px">尚未导入教务已选课表（导入后可在此勾选并与推荐方案 Diff）</span>'}
+        </div>
+      </div>
+    `;
+
+    let strategyGroupsHtml = '';
+    if (isRound2) {
+      const list = getStrategyArrangements('course_count');
+      const selectedRanks = selected.filter((p) => !p.isEnrolledPlan).map((p) => p.rank);
+      const maxChipRank = Math.max(12, ...selectedRanks);
+      const chips = list
+        .filter((a) => a.rank <= maxChipRank)
+        .map((a) => renderPlanChip(wrapStrategyArrangement(a, 'course_count')))
+        .join('');
+      strategyGroupsHtml = `
+        <div class="diff-strategy-row">
+          <span class="diff-strategy-label">二轮推荐</span>
+          <div class="diff-chip-row" role="group" aria-label="二轮推荐方案">${chips}</div>
+        </div>
+      `;
+    } else {
+      strategyGroupsHtml = ROUND1_STRATEGIES.map((strat) => {
+        const list = getStrategyArrangements(strat.key);
+        if (!list.length) return '';
+        const selectedForStrat = selected.filter((p) => p.strategy === strat.key).map((p) => p.rank);
+        const defaultLimit = strat.key === activeStrategyKey() ? 8 : 5;
+        const maxChipRank = Math.max(defaultLimit, ...selectedForStrat);
+        const chips = list
+          .filter((a) => a.rank <= maxChipRank)
+          .map((a) => renderPlanChip(wrapStrategyArrangement(a, strat.key)))
+          .join('');
+        return `
+          <div class="diff-strategy-row">
+            <span class="diff-strategy-label">${esc(strat.label)}</span>
+            <div class="diff-chip-row" role="group" aria-label="${esc(strat.label)}方案">${chips}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    const presetsHtml = `
+      <div class="diff-quick-presets">
+        <span class="muted">快捷对比：</span>
+        ${!isRound2 && hasCrossStrategyOptions()
+          ? '<button type="button" class="btn btn-xs btn-secondary" data-diff-preset="cross3">跨 3 策略 #1</button>'
+          : ''}
+        ${enrolledPlan && appState.arrangements.length
+          ? '<button type="button" class="btn btn-xs btn-secondary" data-diff-preset="enrolled-vs-top">目前课表 vs 当前 #1</button>'
+          : ''}
+        ${enrolledPlan && !isRound2 && hasCrossStrategyOptions()
+          ? '<button type="button" class="btn btn-xs btn-ghost" data-diff-preset="enrolled-vs-cross3">目前课表 vs 跨 3 策略 #1</button>'
+          : ''}
+        ${appState.arrangements.length >= 3
+          ? '<button type="button" class="btn btn-xs btn-ghost" data-diff-preset="top3">当前策略前 3</button>'
+          : ''}
+      </div>
+    `;
 
     if (selected.length < 2) {
       summaryEl.textContent = `当前已选 ${selected.length} 个方案，请至少勾选 2 个方案。`;
       toTtBtn.disabled = true;
       body.innerHTML = `
         <div class="diff-controls">
-          <div class="diff-chip-row" role="group" aria-label="选择参与对比的排列方案">${chipsHtml}</div>
+          ${presetsHtml}
+          <div class="diff-strategy-groups">
+            ${enrolledRowHtml}
+            ${strategyGroupsHtml}
+          </div>
         </div>
-        <div class="empty-state">请在上方至少点选 <strong>2 个排列方案</strong> 以生成 Diff 对比预览。</div>
+        <div class="empty-state">请在上方至少点选 <strong>2 个方案</strong>（可跨推荐策略，也可包含「目前课表」）以生成 Diff 对比预览。</div>
       `;
       return;
     }
 
     toTtBtn.disabled = false;
-    const base = getDiffBaseArrangement(selected);
     const diff = buildMultiArrangementDiff(selected, base);
-    const baseEarly = diff.earlyCounts.get(base.rank) || 0;
+    const baseKey = planDiffKey(base);
+    const baseEarly = diff.earlyCounts.get(baseKey) || 0;
+    const baseShortLabel = formatPlanLabel(base, selected);
 
-    summaryEl.textContent = `对比 ${selected.length} 个方案（基准 #${base.rank}）· 同课号换班 ${diff.swapCount} 门 · 增减 ${diff.presenceCount} 门 · 完全一致 ${diff.commonCount} 门`;
+    summaryEl.textContent = `对比 ${selected.length} 个方案（基准 ${baseShortLabel}）· 同课号换班 ${diff.swapCount} 门 · 增减 ${diff.presenceCount} 门 · 完全一致 ${diff.commonCount} 门`;
 
     const baseOptions = selected
-      .map((a) => `<option value="${a.rank}" ${a.rank === base.rank ? 'selected' : ''}>方案 #${a.rank}（${a.total_count} 门 · ${isRound2 ? `${a.total_credits} 学分` : `${a.joint_percent.toFixed(1)}%`}）</option>`)
+      .map((p) => {
+        const lbl = formatPlanLabel(p, selected, { full: true });
+        return `<option value="${esc(p.diffId)}" ${p.diffId === base.diffId ? 'selected' : ''}>${esc(lbl)}（${p.total_count} 门 · ${isRound2 ? `${p.total_credits} 学分` : `${p.joint_percent.toFixed(1)}%`}）</option>`;
+      })
       .join('');
 
-    const planHeadCols = selected.map((arr) => {
-      const isBase = arr.rank === base.rank;
+    const planHeadCols = selected.map((plan) => {
+      const isBase = plan.diffId === base.diffId;
+      const badgeText = plan.isEnrolledPlan ? '目前' : `#${plan.rank}`;
+      const titleText = formatPlanLabel(plan, selected, { full: true });
+      const stratTag = !plan.isEnrolledPlan && !isRound2 && isCrossStrategySelection(selected)
+        ? `<span class="mini-pill mini-same">${esc(strategyMeta(plan.strategy).label)}</span>`
+        : plan.isEnrolledPlan
+          ? '<span class="mini-pill mini-enrolled">教务已选</span>'
+          : '';
       return `
         <th scope="col" class="${isBase ? 'is-base-col' : ''}">
           <div class="diff-col-head">
-            <span class="rank-num">#${arr.rank}</span>
+            <span class="rank-num">${esc(badgeText)}</span>
             <div>
-              <div>方案 #${arr.rank} ${isBase ? '<span class="mini-pill mini-diff-base">基准</span>' : ''}</div>
-              <div class="muted">${arr.total_count} 门 · ${arr.total_credits} 学分</div>
+              <div>${esc(titleText)} ${stratTag} ${isBase ? '<span class="mini-pill mini-diff-base">基准</span>' : ''}</div>
+              <div class="muted">${plan.total_count} 门 · ${plan.total_credits} 学分</div>
             </div>
           </div>
         </th>
@@ -1044,18 +1625,18 @@
     const probMetricRows = isRound2 ? '' : `
       <tr>
         <th scope="row">联合选上概率</th>
-        ${selected.map((a) => {
-          const isBase = a.rank === base.rank;
-          const dJoint = isBase ? '' : formatSignedDelta(a.joint_percent - base.joint_percent, 1, '%');
-          return `<td class="${isBase ? 'is-base-col' : ''}"><b>${a.joint_percent.toFixed(1)}%</b> ${dJoint}</td>`;
+        ${selected.map((p) => {
+          const isBase = p.diffId === base.diffId;
+          const dJoint = isBase ? '' : formatSignedDelta(p.joint_percent - base.joint_percent, 1, '%');
+          return `<td class="${isBase ? 'is-base-col' : ''}"><b>${p.joint_percent.toFixed(1)}%</b> ${dJoint}</td>`;
         }).join('')}
       </tr>
       <tr>
         <th scope="row">预计选中 / 稳选</th>
-        ${selected.map((a) => {
-          const isBase = a.rank === base.rank;
-          const dExp = isBase ? '' : formatSignedDelta(a.expected_courses - base.expected_courses, 2, ' 门');
-          return `<td class="${isBase ? 'is-base-col' : ''}">预计 <b>${a.expected_courses.toFixed(2)}</b> 门 ${dExp}<div class="muted">稳选（≥${appState.stableProbabilityPercent}%）${a.stable_count} 门</div></td>`;
+        ${selected.map((p) => {
+          const isBase = p.diffId === base.diffId;
+          const dExp = isBase ? '' : formatSignedDelta(p.expected_courses - base.expected_courses, 2, ' 门');
+          return `<td class="${isBase ? 'is-base-col' : ''}">预计 <b>${p.expected_courses.toFixed(2)}</b> 门 ${dExp}<div class="muted">稳选（≥${appState.stableProbabilityPercent}%）${p.stable_count} 门</div></td>`;
         }).join('')}
       </tr>
     `;
@@ -1063,43 +1644,56 @@
     const metricRows = `
       <tr>
         <th scope="row">门数 / 总学分</th>
-        ${selected.map((a) => {
-          const isBase = a.rank === base.rank;
-          const dCount = isBase ? '' : formatSignedDelta(a.total_count - base.total_count, 0, ' 门');
-          const dCred = isBase ? '' : formatSignedDelta(a.total_credits - base.total_credits, 1, ' 学分');
-          return `<td class="${isBase ? 'is-base-col' : ''}"><b>${a.total_count} 门 · ${a.total_credits} 学分</b> ${dCount} ${dCred}</td>`;
+        ${selected.map((p) => {
+          const isBase = p.diffId === base.diffId;
+          const dCount = isBase ? '' : formatSignedDelta(p.total_count - base.total_count, 0, ' 门');
+          const dCred = isBase ? '' : formatSignedDelta(p.total_credits - base.total_credits, 1, ' 学分');
+          return `<td class="${isBase ? 'is-base-col' : ''}"><b>${p.total_count} 门 · ${p.total_credits} 学分</b> ${dCount} ${dCred}</td>`;
         }).join('')}
       </tr>
       ${probMetricRows}
       <tr>
         <th scope="row">想要程度构成</th>
-        ${selected.map((a) => {
-          const isBase = a.rank === base.rank;
-          const dMust = isBase ? '' : formatSignedDelta(a.must_count - base.must_count, 0, ' 特想');
-          return `<td class="${isBase ? 'is-base-col' : ''}">★特想 <b>${a.must_count}</b> · 一般 ${a.normal_count}${a.optional_count ? ` · 可丢 ${a.optional_count}` : ''} ${dMust}</td>`;
+        ${selected.map((p) => {
+          const isBase = p.diffId === base.diffId;
+          const dMust = isBase ? '' : formatSignedDelta(p.must_count - base.must_count, 0, ' 特想');
+          return `<td class="${isBase ? 'is-base-col' : ''}">★特想 <b>${p.must_count}</b> · 一般 ${p.normal_count}${p.optional_count ? ` · 可丢 ${p.optional_count}` : ''} ${dMust}</td>`;
         }).join('')}
       </tr>
       <tr>
         <th scope="row">早八时段（1–2节）</th>
-        ${selected.map((a) => {
-          const isBase = a.rank === base.rank;
-          const ec = diff.earlyCounts.get(a.rank) || 0;
+        ${selected.map((p) => {
+          const isBase = p.diffId === base.diffId;
+          const ec = diff.earlyCounts.get(planDiffKey(p)) || 0;
           const dEarly = isBase ? '' : formatSignedDelta(ec - baseEarly, 0, ' 次', true);
           return `<td class="${isBase ? 'is-base-col' : ''}"><span class="mini-pill ${ec === 0 ? 'mini-p-high' : 'mini-p-mid'}">${ec === 0 ? '无早八' : `${ec} 次早八`}</span> ${dEarly}</td>`;
         }).join('')}
       </tr>
       <tr>
         <th scope="row">快捷操作</th>
-        ${selected.map((a) => `
-          <td class="${a.rank === base.rank ? 'is-base-col' : ''}">
-            <div class="diff-col-actions">
-              <button type="button" class="btn btn-xs btn-secondary" data-diff-single-preview="${a.rank}">预览 #${a.rank}</button>
-              ${isRound2
-                ? `<button type="button" class="btn btn-xs btn-primary" data-diff-grab="${a.rank}">定时抢课 #${a.rank}</button>`
-                : `<button type="button" class="btn btn-xs btn-primary" data-diff-apply="${a.rank}">选取 #${a.rank}</button>`}
-            </div>
-          </td>
-        `).join('')}
+        ${selected.map((p) => {
+          const isBase = p.diffId === base.diffId;
+          const lbl = formatPlanLabel(p, selected);
+          if (p.isEnrolledPlan) {
+            return `
+              <td class="${isBase ? 'is-base-col' : ''}">
+                <div class="diff-col-actions">
+                  <button type="button" class="btn btn-xs btn-secondary" data-diff-view-enrolled>查看目前课表</button>
+                </div>
+              </td>
+            `;
+          }
+          return `
+            <td class="${isBase ? 'is-base-col' : ''}">
+              <div class="diff-col-actions">
+                <button type="button" class="btn btn-xs btn-secondary" data-diff-single-preview="${esc(p.diffId)}">预览 ${esc(lbl)}</button>
+                ${isRound2
+                  ? `<button type="button" class="btn btn-xs btn-primary" data-diff-grab="${p.rank}">定时抢课 #${p.rank}</button>`
+                  : `<button type="button" class="btn btn-xs btn-primary" data-diff-apply="${esc(p.diffId)}">选取 ${esc(lbl)}</button>`}
+              </div>
+            </td>
+          `;
+        }).join('')}
       </tr>
     `;
 
@@ -1120,10 +1714,11 @@
 
     const courseRows = visibleGroups.length
       ? visibleGroups.map((group) => {
-          const baseCourse = group.byRank.get(base.rank) || null;
-          const cells = selected.map((arr) => {
-            const c = group.byRank.get(arr.rank) || null;
-            const isBase = arr.rank === base.rank;
+          const baseCourse = group.byRank.get(baseKey) || null;
+          const cells = selected.map((plan) => {
+            const pKey = planDiffKey(plan);
+            const c = group.byRank.get(pKey) || null;
+            const isBase = plan.diffId === base.diffId;
             const schedText = c ? (c.schedule_text || '').replace(/\n/g, ' / ') : '';
 
             if (isBase) {
@@ -1145,7 +1740,7 @@
               return `
                 <td class="diff-cell-drop">
                   <div><span class="diff-badge drop">− 移出</span></div>
-                  <div class="muted">移出 ${esc(baseCourse.jxbmc)}</div>
+                  <div class="muted">${base.isEnrolledPlan ? '将退选' : '移出'} ${esc(baseCourse.jxbmc)}</div>
                 </td>
               `;
             }
@@ -1203,7 +1798,11 @@
 
     body.innerHTML = `
       <div class="diff-controls">
-        <div class="diff-chip-row" role="group" aria-label="选择参与对比的排列方案">${chipsHtml}</div>
+        ${presetsHtml}
+        <div class="diff-strategy-groups">
+          ${enrolledRowHtml}
+          ${strategyGroupsHtml}
+        </div>
         <div class="diff-toolbar-options">
           <label class="inline-field" for="arr-diff-base">
             对比基准：
@@ -1266,10 +1865,15 @@
     }
 
     const stableStrategy = !isRound2 && appState.arrangementStrategy === 'stable_courses';
+    const activeStrat = activeStrategyKey();
+    const compareIdSet = new Set(getEffectiveCompareIds());
+    const previewPlan = getActivePreviewPlan();
+    const canCompareAny = appState.arrangements.length >= 2 || getEnrolledCourses().length > 0 || hasCrossStrategyOptions();
     box.innerHTML = appState.arrangements
       .map((arr) => {
-        const isPreview = !appState.diffPreviewActive && appState.previewRank === arr.rank;
-        const isCompared = appState.compareRanks.includes(arr.rank);
+        const planId = makePlanId(activeStrat, arr.rank);
+        const isPreview = !appState.diffPreviewActive && previewPlan?.diffId === planId;
+        const isCompared = compareIdSet.has(planId);
         const pCls = arr.joint_probability >= 0.6 ? 'good' : arr.joint_probability >= 0.25 ? 'mid' : 'low';
         const jointMetric = `<span class="metric-tag ${pCls}" title="所有课程联合选上概率 Π(p)">联合概率 ${arr.joint_percent.toFixed(1)}%</span>`;
         const headlineMetric = isRound2
@@ -1318,17 +1922,17 @@
             </div>
             <div class="arr-courses">${rowsHtml}</div>
             <div class="arr-actions">
-              ${appState.arrangements.length >= 2 ? `
-                <button type="button" class="btn btn-xs ${isCompared ? 'btn-compare-on' : 'btn-ghost'} btn-arr-compare" data-rank="${arr.rank}" aria-pressed="${isCompared}">
+              ${canCompareAny ? `
+                <button type="button" class="btn btn-xs ${isCompared ? 'btn-compare-on' : 'btn-ghost'} btn-arr-compare" data-rank="${arr.rank}" data-plan-id="${esc(planId)}" aria-pressed="${isCompared}">
                   ${isCompared ? '✓ 对比中' : '+ 对比'}
                 </button>
               ` : ''}
-              <button class="btn btn-xs btn-secondary btn-arr-preview" data-rank="${arr.rank}" aria-pressed="${isPreview}">
+              <button class="btn btn-xs btn-secondary btn-arr-preview" data-rank="${arr.rank}" data-plan-id="${esc(planId)}" aria-pressed="${isPreview}">
                 ${isPreview ? '正在预览' : '预览课表'}
               </button>
               ${isRound2
                 ? `<button class="btn btn-xs btn-primary btn-arr-grab" data-rank="${arr.rank}">定时抢课</button>`
-                : `<button class="btn btn-xs btn-primary btn-arr-apply" data-rank="${arr.rank}">一键选取</button>`}
+                : `<button class="btn btn-xs btn-primary btn-arr-apply" data-rank="${arr.rank}" data-plan-id="${esc(planId)}">一键选取</button>`}
             </div>
           </div>
         `;
@@ -1367,13 +1971,18 @@
         const cur = courseEnrolledCount(c);
         const rem = courseRemainingSeats(c);
         const bdLine = isRound2
-          ? `人数 ${cur}/${capText(c.capacity)}${rem === null ? '（容量待补全）' : rem > 0 ? `（余 ${rem}）` : '（已满）'}`
+          ? (c.is_enrolled
+              ? `教务已选 · 人数 ${cur}/${capText(c.capacity)}`
+              : `人数 ${cur}/${capText(c.capacity)}${rem === null ? '（容量待补全）' : rem > 0 ? `（余 ${rem}）` : rem < 0 ? `（超容 ${Math.abs(rem)}）` : '（已满）'}`)
           : bd
             ? `实时 ${bd.total_real}/${capText(c.capacity)}（预${bd.preset_count} 培${bd.plan_count} 高${bd.senior_count} 其${bd.other_count}）`
             : `列表参考 ${c.ref_enrolled}/${capText(c.capacity)}（未采集明细）`;
         const headBadge = isRound2
-          ? `<div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">${seatBadgeMarkup(c, { showEnrolled: true })}</div>`
-          : `<span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>`;
+          ? seatBadgeMarkup(c, { showEnrolled: true })
+          : `<div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end">
+               ${c.is_enrolled ? '<span class="mini-pill mini-enrolled">已选</span>' : ''}
+               <span class="mini-pill ${pBadgeClass(pr?.p)}">${pText(pr)}</span>
+             </div>`;
 
         return `
           <div class="pool-card desire-${esc(c.desire)}">
@@ -1422,6 +2031,8 @@
     }
 
     const sorted = [...appState.courses].sort((a, b) => {
+      if (Boolean(a.is_enrolled) !== Boolean(b.is_enrolled)) return a.is_enrolled ? -1 : 1;
+      if (a.is_enrolled && b.is_enrolled) return 0;
       const hasCapA = (a.capacity || 0) > 0;
       const hasCapB = (b.capacity || 0) > 0;
       if (hasCapA !== hasCapB) return hasCapA ? -1 : 1;
@@ -1433,23 +2044,25 @@
 
     box.innerHTML = sorted
       .map((c) => {
-        const cur = c.breakdown ? c.breakdown.total_real : c.ref_enrolled || 0;
+        const cur = courseEnrolledCount(c);
         const hasCap = (c.capacity || 0) > 0;
         const rem = hasCap ? c.capacity - cur : null;
-        const tagCls = !hasCap ? 'mid' : rem > 0 ? 'good' : 'low';
-        const remText = !hasCap ? '容量待补全' : rem < 0 ? `超容 ${Math.abs(rem)}` : rem === 0 ? '已满' : `余 ${rem}`;
+        const tagCls = c.is_enrolled ? 'good' : !hasCap ? 'mid' : rem > 0 ? 'good' : 'low';
+        const remText = c.is_enrolled
+          ? '已选'
+          : !hasCap ? '容量待补全' : rem < 0 ? `超容 ${Math.abs(rem)}` : rem === 0 ? '已满' : `余 ${rem}`;
         return `
           <div class="pool-card desire-${esc(c.desire)}">
             <div class="pool-head">
               <div>
-                <div class="pool-title">${esc(c.jxbmc)} ${c.is_enrolled ? '<span class="mini-pill mini-enrolled">已选</span>' : ''}</div>
+                <div class="pool-title">${esc(c.jxbmc)}</div>
                 <div class="muted">${esc(c.kch_id)} · ${esc(c.teacher)} · ${esc(c.campus)}</div>
               </div>
               <span class="metric-tag ${tagCls}">${remText}</span>
             </div>
             <div class="pool-meta">
               <div>${esc((c.schedule_text || '').replace(/\n/g, ' / '))}</div>
-              <div>人数：${cur} / ${capText(c.capacity)} ${c.breakdown ? '（实时统计）' : '（实时余量）'}</div>
+              <div>人数：${cur} / ${capText(c.capacity)} ${c.is_enrolled ? '（教务已选）' : c.breakdown ? '（实时统计）' : '（实时余量）'}</div>
             </div>
           </div>
         `;
@@ -1496,12 +2109,13 @@
       ? `<div class="breakdown-box">
            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
              <b>二轮实时名额状态</b>
-             <div style="display:flex;gap:6px;align-items:center">${seatBadgeMarkup(c, { showEnrolled: true })}</div>
+             ${seatBadgeMarkup(c, { showEnrolled: true })}
            </div>
            <div class="muted" style="margin-top:6px">
              当前人数：<b>${cur}</b> / 课容量 <b>${c.capacity > 0 ? c.capacity : '待补全'}</b>
-             ${rem !== null ? ` · 剩余名额 <b>${Math.max(0, rem)}</b>` : ''}
-             ${c.is_enrolled ? ' · 该教学班已在当前教务已选课表中' : ''}
+             ${c.is_enrolled
+               ? ' · 该教学班已在当前教务已选课表中'
+               : (rem !== null ? ` · 剩余名额 <b>${Math.max(0, rem)}</b>` : '')}
            </div>
          </div>`
       : `<div class="breakdown-box">
@@ -1601,7 +2215,7 @@
     const bd = course.breakdown;
     return bd
       ? `实${bd.total_real}/${capText(course.capacity)}<br/><span class="muted">预${bd.preset_count} 培${bd.plan_count} 高${bd.senior_count} 其${bd.other_count}</span>`
-      : `参考 ${course.ref_enrolled}/${capText(course.capacity)}`;
+      : `参考 ${courseEnrolledCount(course)}/${capText(course.capacity)}`;
   }
 
   function importProbabilityMarkup(course, saved) {
@@ -1729,13 +2343,11 @@
             : seatBadgeMarkup({ ...c, is_enrolled: enrolled }, { showEnrolled: enrolled }))
         : importProbabilityMarkup(c, saved);
 
-      const titleTag = enrolled
-        ? '<span class="mini-pill mini-enrolled">教务已选</span>'
-        : saved
-          ? '<span class="mini-pill mini-p-high">已在课表</span>'
-          : conflict.hasSameKch
-            ? '<span class="mini-pill mini-same">同课号候选</span>'
-            : '';
+      const titleTag = saved
+        ? '<span class="mini-pill mini-p-high">已在课表</span>'
+        : conflict.hasSameKch
+          ? '<span class="mini-pill mini-same">同课号候选</span>'
+          : '';
 
       return `
         <tr data-idx="${idx}" data-jxb="${esc(c.jxb_id)}" class="${rowClasses}">
@@ -1753,7 +2365,7 @@
             <div class="muted">${esc(c.campus)}</div>
             ${conflictBadgeHtml}
           </td>
-          <td class="imp-breakdown">${importBreakdownMarkup(c)}</td>
+          <td class="imp-breakdown">${importBreakdownMarkup({ ...c, is_enrolled: enrolled })}</td>
           <td class="imp-probability">${sixthCellHtml}</td>
           <td>
             <select class="select ${checkPrefix}-desire" data-idx="${idx}" aria-label="${esc(c.jxbmc)} 的想要程度" ${fullBlocked ? 'disabled' : ''}>
@@ -2061,17 +2673,20 @@
   // -------------------------
   // One-Click Arrangement Apply (High Availability)
   // -------------------------
-  async function openApplyPreview(rank) {
-    const arr = appState.arrangements.find((a) => a.rank === rank);
-    if (!arr || appState.applying) return;
-    const preview = { rank, ids: arr.jxb_ids, token: null };
+  async function openApplyPreview(rankOrPlanId) {
+    const plan = typeof rankOrPlanId === 'string' && rankOrPlanId.includes(':')
+      ? resolveDiffPlan(rankOrPlanId)
+      : resolveDiffPlan(makePlanId(activeStrategyKey(), Number(rankOrPlanId)));
+    if (!plan || plan.isEnrolledPlan || appState.applying) return;
+    const preview = { rank: plan.rank, planId: plan.diffId, ids: plan.jxb_ids, token: null };
     appState.applyPreview = preview;
     const dialog = document.getElementById('modal-apply');
     const body = document.getElementById('apply-body');
     const confirm = document.getElementById('btn-confirm-apply');
     const isCurrent = () => dialog.open && appState.applyPreview === preview;
 
-    document.getElementById('apply-title').textContent = `确认选课方案 #${arr.rank}`;
+    const titleLbl = formatPlanLabel(plan, [plan], { full: true });
+    document.getElementById('apply-title').textContent = `确认选课${titleLbl}`;
     body.innerHTML = `<div class="empty-state" role="status">正在读取教务已选课程并计算变更…</div>`;
     confirm.disabled = true;
     openModal('modal-apply');
@@ -2159,9 +2774,12 @@
         body.innerHTML = `<div class="alert-box alert-danger" role="alert">执行中断。${esc(res.error)}</div>`;
         if (res.preview_required) {
           body.insertAdjacentHTML('beforeend', '<div class="apply-retry"><button type="button" class="btn btn-secondary">重新生成执行预览</button></div>');
-          body.querySelector('.apply-retry button').addEventListener('click', () => openApplyPreview(preview.rank));
+          body.querySelector('.apply-retry button').addEventListener('click', () => openApplyPreview(preview.planId || preview.rank));
         }
         return;
+      }
+      if (res.state) {
+        applyAppState(res.state);
       }
       const logsHtml = (res.logs || [])
         .map(
@@ -2208,11 +2826,15 @@
   }
 
   async function importAllSelectedCourses() {
-    const btn = document.getElementById('btn-r2-import-selected');
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = '导入中…';
-    }
+    const r2Btn = document.getElementById('btn-r2-import-selected');
+    const topBtn = document.getElementById('btn-import-selected');
+    const topLbl = document.getElementById('btn-import-selected-label');
+    const emptyBtn = document.getElementById('btn-empty-import-selected');
+    const syncBtns = [r2Btn, topBtn, emptyBtn].filter(Boolean);
+    syncBtns.forEach((b) => { b.disabled = true; });
+    if (r2Btn) r2Btn.textContent = '导入中…';
+    if (topLbl) topLbl.textContent = '导入中…';
+    if (emptyBtn) emptyBtn.textContent = '导入中…';
     try {
       const res = await api().import_selected_courses('normal');
       if (!res.ok) {
@@ -2220,14 +2842,15 @@
         return;
       }
       applyAppState(res.state);
-      toast(`已同步导入全部 ${res.imported} 门教务已选课程`, 'ok');
+      const warnSuffix = res.warning ? `（${res.warning}）` : '';
+      toast(`已同步导入全部 ${res.imported} 门教务已选课程${warnSuffix}`, res.warning ? 'warn' : 'ok');
     } catch (err) {
       toast(`导入已选课程失败：${err.message}`, 'err');
     } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = '一键导入已选';
-      }
+      syncBtns.forEach((b) => { b.disabled = false; });
+      if (r2Btn) r2Btn.textContent = '一键导入已选';
+      if (topLbl) topLbl.textContent = '导入已选';
+      if (emptyBtn) emptyBtn.textContent = '一键导入已选课表';
     }
   }
 
@@ -2722,8 +3345,10 @@
       });
     });
 
-    // Round 2 workflow bar actions
+    // Round 2 workflow bar & Round 1 import-selected actions
     document.getElementById('btn-r2-import-selected')?.addEventListener('click', importAllSelectedCourses);
+    document.getElementById('btn-import-selected')?.addEventListener('click', importAllSelectedCourses);
+    document.getElementById('btn-empty-import-selected')?.addEventListener('click', importAllSelectedCourses);
     document.getElementById('btn-r2-open-import')?.addEventListener('click', () => {
       document.getElementById('btn-open-import').click();
     });
@@ -2821,15 +3446,33 @@
       });
     });
 
+    document.querySelectorAll('.tt-view-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        appState.timetableView = btn.dataset.ttView === 'enrolled' ? 'enrolled' : 'all';
+        appState.previewPlanId = null;
+        appState.previewRank = null;
+        appState.diffPreviewActive = false;
+        renderTimetable();
+        renderArrangements();
+        renderEnrolledTab();
+      });
+    });
+
+    document.getElementById('btn-diff-enrolled')?.addEventListener('click', () => {
+      openEnrolledDiff();
+    });
+
     document.getElementById('btn-open-diff-modal').addEventListener('click', () => {
       openArrDiffModal();
     });
 
     document.getElementById('btn-exit-preview').addEventListener('click', () => {
+      appState.previewPlanId = null;
       appState.previewRank = null;
       appState.diffPreviewActive = false;
       renderTimetable();
       renderArrangements();
+      renderEnrolledTab();
       document.getElementById('timetable-grid').parentElement.focus();
     });
 
@@ -2843,8 +3486,12 @@
       if (!appState.courses.length) return;
       if (!confirm(`确定清空全部 ${appState.courses.length} 个预导入教学班吗？（不会影响教务实际已选课）`)) return;
       const res = await api().clear_courses();
+      appState.timetableView = 'all';
+      appState.previewPlanId = null;
       appState.previewRank = null;
+      appState.compareIds = [];
       appState.compareRanks = [];
+      appState.diffBaseId = null;
       appState.diffBaseRank = null;
       appState.diffPreviewActive = false;
       applyAppState(res.state);
@@ -2882,6 +3529,14 @@
       changeArrangementStrategy(e.target.value);
     });
     document.getElementById('arr-compare-bar').addEventListener('click', (e) => {
+      if (e.target.closest('[data-diff-enrolled]')) {
+        openEnrolledDiff();
+        return;
+      }
+      if (e.target.closest('[data-diff-cross-strategies]')) {
+        openCrossStrategyDiff();
+        return;
+      }
       const quickBtn = e.target.closest('[data-quick-diff]');
       if (quickBtn) {
         openArrDiffModal(Number(quickBtn.dataset.quickDiff));
@@ -2893,40 +3548,51 @@
       }
       if (e.target.closest('[data-toggle-tt-diff]')) {
         appState.diffPreviewActive = !appState.diffPreviewActive;
-        if (appState.diffPreviewActive) appState.previewRank = null;
+        if (appState.diffPreviewActive) {
+          appState.previewPlanId = null;
+          appState.previewRank = null;
+        }
         renderTimetable();
         renderArrangements();
+        renderEnrolledTab();
         return;
       }
       if (e.target.closest('[data-clear-diff]')) {
+        appState.compareIds = [];
         appState.compareRanks = [];
+        appState.diffBaseId = null;
         appState.diffBaseRank = null;
         appState.diffPreviewActive = false;
         renderTimetable();
         renderArrangements();
+        renderEnrolledTab();
       }
     });
     document.getElementById('arrangements-list').addEventListener('click', (e) => {
       const cmp = e.target.closest('.btn-arr-compare');
       if (cmp) {
+        const planId = cmp.dataset.planId || makePlanId(activeStrategyKey(), Number(cmp.dataset.rank));
         const r = Number(cmp.dataset.rank);
-        toggleCompareRank(r);
+        toggleComparePlan(planId);
         document.querySelector(`.btn-arr-compare[data-rank="${r}"]`)?.focus();
         return;
       }
       const pv = e.target.closest('.btn-arr-preview');
       if (pv) {
+        const planId = pv.dataset.planId || makePlanId(activeStrategyKey(), Number(pv.dataset.rank));
         const r = Number(pv.dataset.rank);
         appState.diffPreviewActive = false;
-        appState.previewRank = appState.previewRank === r ? null : r;
+        appState.previewPlanId = appState.previewPlanId === planId ? null : planId;
+        syncLegacyRankFields();
         renderTimetable();
         renderArrangements();
+        renderEnrolledTab();
         document.querySelector(`.btn-arr-preview[data-rank="${r}"]`)?.focus();
         return;
       }
       const ap = e.target.closest('.btn-arr-apply');
       if (ap) {
-        openApplyPreview(Number(ap.dataset.rank));
+        openApplyPreview(ap.dataset.planId || Number(ap.dataset.rank));
         return;
       }
       const gr = e.target.closest('.btn-arr-grab');
@@ -2935,30 +3601,114 @@
       }
     });
 
+    // Enrolled tab actions
+    document.getElementById('enrolled-summary-bar')?.addEventListener('click', (e) => {
+      if (e.target.closest('[data-enrolled-sync]')) {
+        importAllSelectedCourses();
+        return;
+      }
+      if (e.target.closest('[data-enrolled-toggle-tt]')) {
+        const viewingEnrolled = !appState.diffPreviewActive && !getActivePreviewPlan() && appState.timetableView === 'enrolled';
+        appState.timetableView = viewingEnrolled ? 'all' : 'enrolled';
+        appState.previewPlanId = null;
+        appState.previewRank = null;
+        appState.diffPreviewActive = false;
+        renderTimetable();
+        renderArrangements();
+        renderEnrolledTab();
+        return;
+      }
+      if (e.target.closest('[data-enrolled-diff]')) {
+        openEnrolledDiff();
+      }
+    });
+    document.getElementById('enrolled-list')?.addEventListener('change', async (e) => {
+      const sel = e.target.closest('.pool-desire-sel');
+      if (sel) {
+        const res = await api().update_desire(sel.dataset.jxb, sel.value, false);
+        applyAppState(res.state);
+        toast('已更新想要程度', 'ok');
+      }
+    });
+    document.getElementById('enrolled-list')?.addEventListener('click', async (e) => {
+      const dBtn = e.target.closest('.btn-pool-detail');
+      if (dBtn) {
+        openCourseDetail(dBtn);
+        return;
+      }
+      const delBtn = e.target.closest('.btn-pool-del');
+      if (delBtn) {
+        const res = await api().delete_course(delBtn.dataset.jxb);
+        applyAppState(res.state);
+        toast('已从课表移除', 'ok');
+      }
+    });
+
     const diffDialog = document.getElementById('modal-arr-diff');
     diffDialog.addEventListener('click', (e) => {
-      const chip = e.target.closest('[data-diff-chip]');
+      const presetBtn = e.target.closest('[data-diff-preset]');
+      if (presetBtn) {
+        const preset = presetBtn.dataset.diffPreset;
+        if (preset === 'cross3') {
+          openCrossStrategyDiff({ openDialog: true });
+        } else if (preset === 'enrolled-vs-top') {
+          openEnrolledDiff(appState.arrangements.length ? [makePlanId(activeStrategyKey(), appState.arrangements[0].rank)] : [], { openDialog: true });
+        } else if (preset === 'enrolled-vs-cross3') {
+          const targets = ROUND1_STRATEGIES
+            .map((s) => {
+              const list = getStrategyArrangements(s.key);
+              return list.length ? makePlanId(s.key, list[0].rank) : null;
+            })
+            .filter(Boolean);
+          openEnrolledDiff(targets, { openDialog: true });
+        } else if (preset === 'top3') {
+          const strat = activeStrategyKey();
+          const ids = appState.arrangements.slice(0, 3).map((a) => makePlanId(strat, a.rank));
+          appState.compareIds = ids;
+          appState.diffBaseId = ids[0] ?? null;
+          syncLegacyRankFields();
+          renderArrDiffModal();
+          renderArrangements();
+          renderTimetable();
+        }
+        return;
+      }
+      const chip = e.target.closest('[data-diff-plan-id], [data-diff-chip]');
       if (chip) {
-        const r = Number(chip.dataset.diffChip);
-        toggleCompareRank(r);
-        diffDialog.querySelector(`[data-diff-chip="${r}"]`)?.focus();
+        const planId = chip.dataset.diffPlanId || makePlanId(activeStrategyKey(), Number(chip.dataset.diffChip));
+        toggleComparePlan(planId);
+        diffDialog.querySelector(`[data-diff-plan-id="${CSS?.escape ? CSS.escape(planId) : planId}"]`)?.focus();
+        return;
+      }
+      if (e.target.closest('[data-diff-view-enrolled]')) {
+        appState.diffPreviewActive = false;
+        appState.previewPlanId = null;
+        appState.previewRank = null;
+        appState.timetableView = 'enrolled';
+        closeModal('modal-arr-diff');
+        renderTimetable();
+        renderArrangements();
+        renderEnrolledTab();
         return;
       }
       const singlePrev = e.target.closest('[data-diff-single-preview]');
       if (singlePrev) {
-        const r = Number(singlePrev.dataset.diffSinglePreview);
+        const raw = singlePrev.dataset.diffSinglePreview;
+        const planId = raw.includes(':') ? raw : makePlanId(activeStrategyKey(), Number(raw));
         appState.diffPreviewActive = false;
-        appState.previewRank = r;
+        appState.previewPlanId = planId;
+        syncLegacyRankFields();
         closeModal('modal-arr-diff');
         renderTimetable();
         renderArrangements();
+        renderEnrolledTab();
         return;
       }
       const applyBtn = e.target.closest('[data-diff-apply]');
       if (applyBtn) {
-        const r = Number(applyBtn.dataset.diffApply);
+        const raw = applyBtn.dataset.diffApply;
         closeModal('modal-arr-diff');
-        openApplyPreview(r);
+        openApplyPreview(raw.includes(':') ? raw : Number(raw));
         return;
       }
       const grabBtn = e.target.closest('[data-diff-grab]');
@@ -2970,7 +3720,11 @@
     });
     diffDialog.addEventListener('change', (e) => {
       if (e.target.id === 'arr-diff-base') {
-        appState.diffBaseRank = Number(e.target.value);
+        const val = String(e.target.value || '');
+        appState.diffBaseId = (val === ENROLLED_PLAN_ID || val.includes(':'))
+          ? val
+          : makePlanId(activeStrategyKey(), Number(val));
+        syncLegacyRankFields();
         renderArrDiffModal();
         if (appState.diffPreviewActive) renderTimetable();
         return;
@@ -2981,12 +3735,14 @@
       }
     });
     document.getElementById('btn-diff-to-timetable').addEventListener('click', () => {
-      if (getSelectedDiffArrangements().length < 2) return;
+      if (getSelectedDiffPlans().length < 2) return;
+      appState.previewPlanId = null;
       appState.previewRank = null;
       appState.diffPreviewActive = true;
       closeModal('modal-arr-diff');
       renderTimetable();
       renderArrangements();
+      renderEnrolledTab();
       toast('已在主课表中开启多方案 Diff 对比预览', 'ok');
     });
 
@@ -3250,11 +4006,18 @@
       courseRemainingSeats,
       renderImportCandidates,
       renderLiveSearchCandidates,
+      buildEnrolledPlan,
+      getSelectedDiffPlans,
       buildMultiArrangementDiff,
       buildTimetableDiffContext,
+      toggleComparePlan,
       toggleCompareRank,
+      openCrossStrategyDiff,
+      openEnrolledDiff,
       openArrDiffModal,
       renderArrDiffModal,
+      renderTimetable,
+      renderEnrolledTab,
       renderGrabMonitor,
     };
   }

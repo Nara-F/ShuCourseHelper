@@ -50,15 +50,28 @@ def test_storage_and_round2_mode(tmp_path: Path):
     assert len(res["state"]["courses"]) == 6
     assert len(res["state"]["arrangements"]) > 0
 
-    # Switch to Round 2: courses remain intact, full non-enrolled demo classes are skipped,
+    # Round 2 has its own isolated course pool (starts empty, does not inherit Round 1 imports)
+    r2_empty = api.set_mode("round2")
+    assert r2_empty["mode"] == "round2"
+    assert r2_empty["courses"] == []
+    assert r2_empty["arrangements"] == []
+
+    # Loading demo data in Round 2 populates only Round 2; full non-enrolled demo classes are skipped,
     # and arrangements are sorted strictly by selectable course count descending (default 100%).
-    r2 = api.set_mode("round2")
+    r2 = api.load_demo_data()["state"]
     assert r2["mode"] == "round2"
     assert len(r2["courses"]) == 6
     assert r2["round2_skipped_full_count"] == 2
     assert len(r2["arrangements"]) == 2
     assert [a["total_count"] for a in r2["arrangements"]] == [3, 2]
     assert all(a["joint_percent"] == 100.0 for a in r2["arrangements"])
+
+    # Clearing Round 2 must not affect Round 1 courses
+    cleared = api.clear_courses()
+    assert cleared["ok"] is True
+    assert cleared["state"]["courses"] == []
+    r1_back = api.set_mode("round1")
+    assert len(r1_back["courses"]) == 6
 
 
 def test_arrangement_strategy_persists_and_survives_round2(tmp_path: Path):
@@ -77,8 +90,10 @@ def test_arrangement_strategy_persists_and_survives_round2(tmp_path: Path):
         api.set_arrangement_strategy("unknown")
 
     reopened = HelperAPI(storage=CourseStorage(db))
-    round2 = reopened.set_mode("round2")
-    assert round2["arrangement_strategy"] == "stable_courses"
+    round2_empty = reopened.set_mode("round2")
+    assert round2_empty["arrangement_strategy"] == "stable_courses"
+    assert round2_empty["courses"] == []
+    round2 = reopened.load_demo_data()["state"]
     assert [a["total_count"] for a in round2["arrangements"]] == [3, 2]
     assert reopened.set_mode("round1")["arrangements"] == state["arrangements"]
 
@@ -467,3 +482,125 @@ def test_fetch_selected_and_refresh_pool_backfill_zero_capacity(tmp_path: Path, 
     assert repaired["capacity"] == 135
     assert repaired["campus"] == "宝山主区"
     assert repaired["probability"]["p"] == pytest.approx((135 - 8 - 111) / 46, abs=1e-5)
+
+
+def test_legacy_db_migrates_courses_to_round1_pool_and_supports_same_jxb_in_both_rounds(tmp_path: Path):
+    db = tmp_path / "legacy_round_split.sqlite3"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            """
+            CREATE TABLE courses (
+                jxb_id TEXT PRIMARY KEY,
+                do_jxb_id TEXT DEFAULT '',
+                kch_id TEXT NOT NULL,
+                kcmc TEXT NOT NULL,
+                jxbmc TEXT NOT NULL,
+                desire TEXT NOT NULL DEFAULT 'normal',
+                capacity INTEGER DEFAULT 0,
+                ref_enrolled INTEGER DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO courses (jxb_id, do_jxb_id, kch_id, kcmc, jxbmc, desire, capacity, ref_enrolled) "
+            "VALUES ('SHARED_1', 'DO_1', 'K1', '高等数学', '高等数学-01', 'must', 60, 72)"
+        )
+
+    storage = CourseStorage(db)
+    r1_courses = storage.list_courses(round_mode="round1")
+    r2_courses = storage.list_courses(round_mode="round2")
+    assert [c.jxb_id for c in r1_courses] == ["SHARED_1"]
+    assert r1_courses[0].desire == "must"
+    assert r1_courses[0].ref_enrolled == 72
+    assert r2_courses == []
+
+    # Same jxb_id imported as enrolled in Round 2 stays independent and clamps over-capacity
+    storage.upsert_course(
+        CourseClass(
+            jxb_id="SHARED_1",
+            do_jxb_id="DO_1",
+            kch_id="K1",
+            kcmc="高等数学",
+            jxbmc="高等数学-01",
+            desire="normal",
+            capacity=60,
+            ref_enrolled=72,
+            is_enrolled=True,
+        ),
+        round_mode="round2",
+    )
+    r1_after = storage.get_course("SHARED_1", round_mode="round1")
+    r2_after = storage.get_course("SHARED_1", round_mode="round2")
+    assert r1_after is not None and r1_after.desire == "must" and r1_after.is_enrolled is False
+    assert r1_after.ref_enrolled == 72
+    assert r2_after is not None and r2_after.desire == "normal" and r2_after.is_enrolled is True
+    assert r2_after.ref_enrolled == 60
+    assert r2_after.is_full is False
+
+
+def test_round1_import_selected_courses_fetches_breakdowns_and_exposes_three_strategies(tmp_path: Path):
+    storage = CourseStorage(tmp_path / "r1_selected.sqlite3")
+    api = HelperAPI(storage)
+    assert api.get_app_state()["mode"] == "round1"
+
+    bridge = Mock()
+    bridge.fetch_selected_courses.return_value = [
+        {
+            "jxb_id": "R1_EN_1",
+            "do_jxb_id": "DO_EN_1",
+            "kch_id": "K_EN_1",
+            "kcmc": "高等数学",
+            "jxbmc": "高等数学-01",
+            "credits": 4.0,
+            "schedule_text": "星期一第1-2节{1-16周}",
+            "capacity": 100,
+            "ref_enrolled": 115,
+        },
+        {
+            "jxb_id": "R1_EN_2",
+            "do_jxb_id": "DO_EN_2",
+            "kch_id": "K_EN_2",
+            "kcmc": "大学英语",
+            "jxbmc": "大学英语-01",
+            "credits": 3.0,
+            "schedule_text": "星期三第3-4节{1-16周}",
+            "capacity": 80,
+            "ref_enrolled": 70,
+        },
+    ]
+    bridge.fetch_breakdown.side_effect = lambda kch, jxb: {
+        "preset_count": 20,
+        "plan_count": 80 if jxb == "R1_EN_1" else 50,
+        "senior_count": 0,
+        "other_count": 0,
+        "total_real": 100 if jxb == "R1_EN_1" else 70,
+        "my_tier": "培养方案已选人数",
+    }
+    api.bridge = bridge
+
+    res = api.import_selected_courses(delay_ms=200)
+    assert res["ok"] is True
+    assert res["mode"] == "round1"
+    assert res["imported"] == 2
+    state = res["state"]
+    assert state["selected_count"] == 2
+    assert state["selected_synced_at"] != ""
+    by_id = {c["jxb_id"]: c for c in state["courses"]}
+    assert by_id["R1_EN_1"]["is_enrolled"] is True
+    assert by_id["R1_EN_1"]["ref_enrolled"] == 115  # Round 1 keeps real reference headcount
+    assert by_id["R1_EN_1"]["breakdown"] is not None
+    assert by_id["R1_EN_1"]["probability"]["p_percent"] == 100.0
+    assert by_id["R1_EN_2"]["is_enrolled"] is True
+    assert by_id["R1_EN_2"]["breakdown"] is not None
+
+    # All 3 Round 1 strategies are exposed for cross-strategy diff
+    by_strat = state["arrangements_by_strategy"]
+    assert set(by_strat.keys()) == {"balanced", "joint_probability", "stable_courses"}
+    assert len(by_strat["balanced"]) >= 1
+    assert len(by_strat["joint_probability"]) >= 1
+    assert len(by_strat["stable_courses"]) >= 1
+
+    # Round 2 pool remains completely isolated and empty
+    r2_state = api.set_mode("round2")
+    assert r2_state["courses"] == []
+    assert r2_state["selected_count"] == 0

@@ -935,26 +935,29 @@ class ShuPortalBridge:
         drops: list[dict[str, Any]],
         enrolls: list[dict[str, Any]],
         request_timeout_ms: int = 5000,
-        stagger_ms: int = 40,
-        max_concurrency: int = 4,
+        stagger_ms: int = 140,
+        max_concurrency: int = 2,
         wave_budget_ms: int = 0,
         straggler_grace_ms: int = 800,
     ) -> dict[str, Any]:
         """
-        Execute one high-performance, high-availability Round 2 grab wave inside the WebView.
-        - Runs ready drops and unblocked enrolls concurrently with bounded concurrency & stagger.
-        - Prioritizes newly unblocked chained enrolls ahead of normal queued operations.
+        Execute one high-performance, low-risk Round 2 grab wave inside the WebView.
+        - Runs ready drops and unblocked enrolls with bounded concurrency & jittered stagger.
+        - Prioritizes newly unblocked chained enrolls ahead of queued tail operations with a
+          brief jittered handoff to avoid exact same-millisecond session collisions.
+        - Immediately halts remaining un-dispatched queued ops within the wave upon risk block,
+          auth expiry, rate limit (429/403/频繁), or not-open-yet responses.
         - Respects remaining wave time budget (`wave_budget_ms`) and flushes fast completed
           results early when a single straggler hangs beyond `straggler_grace_ms`.
-        - Parses `Retry-After` on 429/503 and classifies 404, 5xx, timeouts, HTML busy pages,
-          not-open-yet, stale tokens, and full classes safely.
+        - Parses `Retry-After` on 429/503 and classifies 403/404, 5xx, timeouts, CAPTCHA/WAF
+          blocks, HTML busy pages, not-open-yet, validation errors, and full classes safely.
         """
         timeout_ms = max(500, min(15000, int(request_timeout_ms or 5000)))
         budget_ms = max(0, int(wave_budget_ms or 0))
         if budget_ms > 0:
             timeout_ms = min(timeout_ms, max(500, budget_ms))
-        stagger = max(0, min(500, int(stagger_ms or 0)))
-        concurrency = max(1, min(8, int(max_concurrency or 4)))
+        stagger = max(0, min(1000, int(stagger_ms or 0)))
+        concurrency = max(1, min(4, int(max_concurrency or 2)))
         grace_ms = max(0, min(5000, int(straggler_grace_ms or 0)))
         if budget_ms > 0:
             outer_timeout_sec = max(2.0, (budget_ms / 1000.0) + 1.5)
@@ -996,6 +999,14 @@ class ShuPortalBridge:
           return /统一身份认证|id=["']loginForm["']|newsso\\.shu\\.edu\\.cn/i.test(text || '');
         }}
 
+        function isRiskBlockText(text) {{
+          return /验证码|人机验证|滑动验证|图形验证|行为验证|安全验证|您已被禁止选课|禁止该用户选课|暂停.{{0,4}}选课资格|账号.{{0,6}}(?:封|禁|锁)|封禁|黑名单|安全拦截|拦截访问|请求已被拦截|您的IP已被|访问被拒绝|access denied|web application firewall|\\bWAF\\b/i.test(text || '');
+        }}
+
+        function isRateLimitText(text) {{
+          return /过于频繁|操作频繁|请求频繁|访问频繁|频率过高|请勿频繁|点击过快|提交过快|触发限流|限流|too many requests|rate\\s*limit/i.test(text || '');
+        }}
+
         function parseRetryAfterMs(resp) {{
           const raw = resp && resp.headers && resp.headers.get ? String(resp.headers.get('Retry-After') || '').trim() : '';
           if (!raw) return 0;
@@ -1029,11 +1040,28 @@ class ShuPortalBridge:
             }};
           }}
           if (status === 401 || status === 403) {{
-            const authExpired = isLoginResponse(resp, text);
+            const authExpired = status === 401 || isLoginResponse(resp, text);
+            if (authExpired) {{
+              return {{
+                ok: false, retryable: true, congestion: false, auth_expired: true, status,
+                code: String(status),
+                msg: '教务登录态疑似失效（HTTP ' + status + '）',
+                elapsed_ms: elapsedMs
+              }};
+            }}
+            if (isRiskBlockText(text)) {{
+              return {{
+                ok: false, retryable: false, congestion: false, risk_blocked: true, status,
+                code: 'RISK_' + status,
+                msg: '检测到教务安全拦截/验证码（HTTP ' + status + '），已自动熔断保护',
+                elapsed_ms: elapsedMs
+              }};
+            }}
             return {{
-              ok: false, retryable: true, congestion: !authExpired, auth_expired: authExpired, status,
+              ok: false, retryable: true, congestion: true, rate_limited: true, status,
+              retry_after_ms: retryAfterMs,
               code: String(status),
-              msg: authExpired ? '教务登录态疑似失效（HTTP ' + status + '）' : '教务网关限流/拒绝（HTTP ' + status + '），继续重试',
+              msg: '教务网关限流/拒绝（HTTP ' + status + '），已降速退避',
               elapsed_ms: elapsedMs
             }};
           }}
@@ -1054,6 +1082,7 @@ class ShuPortalBridge:
         let stragglerTimer;
         let hasDefinitiveResult = false;
         let pendingChainWaiters = 0;
+        let waveHaltReason = '';
 
         function maybeArmStragglerCutoff() {{
           if (!stragglerGraceMs || !hasDefinitiveResult || stragglerTimer !== undefined) return;
@@ -1077,7 +1106,13 @@ class ShuPortalBridge:
         }}
 
         function recordSettledOutcome(out) {{
-          if (out && (out.ok || out.full || out.permanent)) {{
+          if (out && !out.skipped_wave_halt && !out.skipped_waiting_drop) {{
+            if (out.risk_blocked) waveHaltReason = waveHaltReason || 'risk_blocked';
+            else if (out.auth_expired) waveHaltReason = waveHaltReason || 'auth_expired';
+            else if (out.rate_limited) waveHaltReason = waveHaltReason || 'rate_limited';
+            else if (out.not_open_yet) waveHaltReason = waveHaltReason || 'not_open_yet';
+          }}
+          if (out && (out.ok || out.full || out.permanent || out.risk_blocked)) {{
             hasDefinitiveResult = true;
           }}
           maybeArmStragglerCutoff();
@@ -1139,10 +1174,18 @@ class ShuPortalBridge:
             activeCount++;
             (async () => {{
               try {{
-                if (staggerMs > 0 && job.priority < 10) {{
+                if (staggerMs > 0 && !waveHaltReason) {{
                   const now = performance.now();
-                  const wait = nextDispatchAt - now;
-                  nextDispatchAt = Math.max(now, nextDispatchAt) + staggerMs;
+                  let wait = 0;
+                  if (job.priority >= 10) {{
+                    // Chained enroll right after blocking drop: short human-jittered handoff
+                    // (50-100ms, bounded by staggerMs) to avoid exact same-ms session lock collision.
+                    wait = Math.round(Math.min(staggerMs * 0.7, 50 + Math.random() * 50));
+                  }} else {{
+                    const jitterStep = staggerMs * (0.75 + Math.random() * 0.5);
+                    wait = nextDispatchAt - now;
+                    nextDispatchAt = Math.max(now, nextDispatchAt) + jitterStep;
+                  }}
                   const maxWait = Number.isFinite(waveDeadline) ? Math.max(0, waveDeadline - now - 150) : wait;
                   const actualWait = Math.min(wait, maxWait);
                   if (actualWait > 0) await new Promise((r) => setTimeout(r, Math.ceil(actualWait)));
@@ -1181,6 +1224,12 @@ class ShuPortalBridge:
         }}
 
         async function runDrop(d) {{
+          if (waveHaltReason) {{
+            return {{
+              jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, skipped_wave_halt: true,
+              code: 'WAVE_HALT', msg: '本轮触发保护/未开放，暂停剩余请求', elapsed_ms: 0
+            }};
+          }}
           const params = new URLSearchParams({{
             kch_id: d.kch_id || '',
             jxb_ids: d.do_jxb_id || d.jxb_id || '',
@@ -1214,6 +1263,18 @@ class ShuPortalBridge:
             }};
           }}
           if (!rawText || rawText[0] === '<' || /<html/i.test(rawText.slice(0, 200))) {{
+            if (isRiskBlockText(rawText.slice(0, 1200))) {{
+              return {{
+                jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: false, risk_blocked: true,
+                code: 'RISK_HTML', msg: '教务返回安全拦截/验证码页面，已自动熔断保护', elapsed_ms: elapsedMs
+              }};
+            }}
+            if (isRateLimitText(rawText.slice(0, 1200))) {{
+              return {{
+                jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, congestion: true, rate_limited: true,
+                code: 'RATE_HTML', msg: '教务提示访问过于频繁，自动降速退避', elapsed_ms: elapsedMs
+              }};
+            }}
             const is404Html = /404|not found/i.test(rawText.slice(0, 400));
             return {{
               jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, congestion: true, is_404: is404Html,
@@ -1228,6 +1289,18 @@ class ShuPortalBridge:
           if (code === '1') {{
             return {{ jxb_id: d.jxb_id, kch_id: d.kch_id, ok: true, retryable: false, code: '1', msg: '退课成功', elapsed_ms: elapsedMs }};
           }}
+          if (isRiskBlockText(code)) {{
+            return {{
+              jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: false, risk_blocked: true,
+              code: 'RISK', msg: code.slice(0, 120), elapsed_ms: elapsedMs
+            }};
+          }}
+          if (isRateLimitText(code)) {{
+            return {{
+              jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, congestion: true, rate_limited: true,
+              code: 'RATE_LIMIT', msg: code.slice(0, 120), elapsed_ms: elapsedMs
+            }};
+          }}
           if (code === '2' || code === '3') {{
             return {{
               jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, congestion: true, code,
@@ -1236,8 +1309,8 @@ class ShuPortalBridge:
           }}
           if (code === '4' || code === '5') {{
             return {{
-              jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, needs_refresh: true, code,
-              msg: code === '5' ? '页面校验超时，自动刷新重试' : '访问校验未通过，自动刷新重试', elapsed_ms: elapsedMs
+              jxb_id: d.jxb_id, kch_id: d.kch_id, ok: false, retryable: true, needs_refresh: true, validation_error: true, code,
+              msg: code === '5' ? '页面校验超时，降速校对后重试' : '访问校验未通过，降速校对后重试', elapsed_ms: elapsedMs
             }};
           }}
           if (/未选|不存在|已退/.test(code)) {{
@@ -1256,6 +1329,12 @@ class ShuPortalBridge:
         }}
 
         async function runEnroll(e) {{
+          if (waveHaltReason) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, skipped_wave_halt: true,
+              flag: 'WAVE_HALT', msg: '本轮触发保护/未开放，暂停剩余请求', elapsed_ms: 0
+            }};
+          }}
           const params = new URLSearchParams({{
             jxb_ids: e.do_jxb_id || e.jxb_id || '',
             kch_id: e.kch_id || '',
@@ -1303,6 +1382,18 @@ class ShuPortalBridge:
             }};
           }}
           if (!rawText || rawText[0] === '<' || /<html/i.test(rawText.slice(0, 200))) {{
+            if (isRiskBlockText(rawText.slice(0, 1200))) {{
+              return {{
+                jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: false, risk_blocked: true,
+                flag: 'RISK_HTML', msg: '教务返回安全拦截/验证码页面，已自动熔断保护', elapsed_ms: elapsedMs
+              }};
+            }}
+            if (isRateLimitText(rawText.slice(0, 1200))) {{
+              return {{
+                jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, congestion: true, rate_limited: true,
+                flag: 'RATE_HTML', msg: '教务提示访问过于频繁，自动降速退避', elapsed_ms: elapsedMs
+              }};
+            }}
             const is404Html = /404|not found/i.test(rawText.slice(0, 400));
             return {{
               jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, congestion: true, is_404: is404Html,
@@ -1324,6 +1415,18 @@ class ShuPortalBridge:
           const msg = String((data && data.msg) || '').trim();
           if (flag === '1' || flag === '6' || flag === '3') {{
             return {{ jxb_id: e.jxb_id, kch_id: e.kch_id, ok: true, retryable: false, flag, msg: msg || '选课成功', elapsed_ms: elapsedMs }};
+          }}
+          if (isRiskBlockText(msg)) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: false, risk_blocked: true,
+              flag: flag || 'RISK', msg, elapsed_ms: elapsedMs
+            }};
+          }}
+          if (isRateLimitText(msg)) {{
+            return {{
+              jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, congestion: true, rate_limited: true,
+              flag: flag || 'RATE_LIMIT', msg, elapsed_ms: elapsedMs
+            }};
           }}
           if (/已选|不可重复|重复选课/.test(msg)) {{
             return {{ jxb_id: e.jxb_id, kch_id: e.kch_id, ok: true, retryable: false, flag: flag || 'ALREADY', msg, elapsed_ms: elapsedMs }};
@@ -1355,6 +1458,7 @@ class ShuPortalBridge:
           if (/校验|非法|失效|教学班.*不存在|参数/.test(msg)) {{
             return {{
               jxb_id: e.jxb_id, kch_id: e.kch_id, ok: false, retryable: true, needs_refresh: true,
+              validation_error: /非法|校验/.test(msg),
               flag, msg, elapsed_ms: elapsedMs
             }};
           }}

@@ -35,9 +35,9 @@
    - **未满课程筛选**：教务搜索默认开启「隐藏已满课程」，且二轮仅允许勾选导入未满教学班；支持按课程号快速「刷新余量」。
    - **推荐方案排序**：仅保留按可选课程数从高到低排列（同门数时按想要程度与学分次序区分）。
    - **定时高性能高可用抢课**：点击「开始抢课」或在任意方案上点击「定时抢课」，选定目标方案与精确到秒的开抢时间：
-     - 等待期间自动会话保活，开抢前 12 秒自动预热校对已选课表并预刷新 `do_jxb_id` / `xkkz_id`。
-     - 到点后在 WebView 内单波并发执行退课与无冲突新课抢入，并在对应退课成功的瞬间零延迟接力选入冲突新课。
-     - 针对长时间 404、502/503/504、HTML 拥堵页、429 限流与超时：连续拥堵时自动切入**单探针轻负载抗压模式**（有界随机退避，避免长期 404 触发限流），恢复瞬间立即全速并发补齐；支持超时后实时课表状态自愈校对，以及新课已满失败时自动尝试回滚对应已退原课。
+     - 等待期间自动随机间隔会话保活，开抢前 12 秒限速预热校对已选课表并预刷新 `do_jxb_id` / `xkkz_id`。
+     - 到点后在 WebView 内以默认 2 并发（可调 1–4）与随机错峰抖动执行退课与无冲突新课抢入，退课成功后快速接力选入冲突新课；波内一旦命中未开放、429/403 限流或风控信号即刻截断同波剩余排队请求。
+     - 针对尚未开放、404、502/503/504、HTML 拥堵页、429/403 限流与超时：未开放或连续拥堵时自动切入**单探针低负载探测模式**（有界随机退避），开放/恢复瞬间自动恢复并发补齐；遇到验证码/安全拦截、连续限流/403、连续校验拦截或登录态连续失效时自动**风控熔断停止**以保护账号；支持超时后实时课表状态自愈校对，以及新课已满失败时自动尝试回滚对应已退原课。
 
 ## 安装与运行
 
@@ -52,12 +52,12 @@
 已有安装包时，在安装包所在目录运行下列命令，文件名按实际版本和架构替换。
 
 ```bash
-sudo apt install ./shucoursehelper_1.3.0-1_amd64.deb
+sudo apt install ./shucoursehelper_1.3.1-1_amd64.deb
 ```
 
 ### Arch Linux
 
-已有安装包时运行 `sudo pacman -U ./shucoursehelper-1.3.0-1-x86_64.pkg.tar.zst`。也可以在源码仓库根目录直接构建并安装。请用普通用户运行 `makepkg`，它会调用 pacman 安装依赖。
+已有安装包时运行 `sudo pacman -U ./shucoursehelper-1.3.1-1-x86_64.pkg.tar.zst`。也可以在源码仓库根目录直接构建并安装。请用普通用户运行 `makepkg`，它会调用 pacman 安装依赖。
 
 ```bash
 sudo pacman -S --needed base-devel
@@ -68,7 +68,7 @@ PKGBUILD 使用当前仓库的源码和 [Arch Extra 中的 python-pywebview](htt
 
 ### Windows
 
-需要 .NET Framework 4.8 和 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/)。解压整个 `ShuCourseHelper-1.3.0-windows-x64.zip`，保留 `_internal` 目录，双击 `ShuCourseHelper.exe` 启动。使用 ZIP 版无需安装 Python。
+需要 .NET Framework 4.8 和 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/)。解压整个 `ShuCourseHelper-1.3.1-windows-x64.zip`，保留 `_internal` 目录，双击 `ShuCourseHelper.exe` 启动。使用 ZIP 版无需安装 Python。
 
 ### 数据位置
 

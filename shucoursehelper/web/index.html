@@ -467,16 +467,16 @@
         </div>
 
         <details class="grab-advanced">
-          <summary>高性能与高可用抗压设置（404 / 高并发 / 回滚策略）</summary>
+          <summary>高性能与防风控抗压设置（404 / 限流熔断 / 回滚策略）</summary>
           <div class="grab-adv-grid">
-            <label>提前触发（毫秒）
-              <input id="grab-advance-ms" class="input" type="number" value="0" min="0" max="2000" step="50" />
+            <label>提前触发（毫秒，建议 0）
+              <input id="grab-advance-ms" class="input" type="number" value="0" min="0" max="1000" step="50" />
             </label>
             <label>404/高并发持续重试上限（秒）
-              <input id="grab-duration-sec" class="input" type="number" value="300" min="15" max="1800" step="30" />
+              <input id="grab-duration-sec" class="input" type="number" value="180" min="15" max="600" step="30" />
             </label>
-            <label>波内最大并发数
-              <input id="grab-concurrency" class="input" type="number" value="4" min="1" max="6" />
+            <label>波内最大并发数（默认 2，防风控）
+              <input id="grab-concurrency" class="input" type="number" value="2" min="1" max="4" />
             </label>
           </div>
           <div class="grab-adv-checks">

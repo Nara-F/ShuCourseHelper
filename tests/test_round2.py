@@ -442,13 +442,13 @@ def test_grab_engine_survives_prolonged_404_with_probe_mode_and_bursts_on_recove
     assert st["summary"]["kept_total"] == 1
     assert st["http_404_count"] >= 4
 
-    # Waves 1 & 2 send full batch; Waves 3 & 4 enter single-probe mode (1 drop, 0 enrolls, conc=1);
-    # Wave 5 probe succeeds on J_OLD -> Wave 6 immediately bursts back to full concurrency for remaining drop & both enrolls!
-    assert wave_calls[0] == (2, 2, 4)
+    # Waves 1 & 2 send full batch (default safe concurrency=2); Waves 3 & 4 enter single-probe mode (1 drop, 0 enrolls, conc=1);
+    # Wave 5 probe succeeds on J_OLD -> Wave 6 immediately bursts back to default concurrency for remaining drop & both enrolls!
+    assert wave_calls[0] == (2, 2, 2)
     assert wave_calls[2] == (1, 0, 1)
     assert wave_calls[3] == (1, 0, 1)
     assert wave_calls[4] == (1, 0, 1)
-    assert wave_calls[5][0] == 1 and wave_calls[5][1] == 2 and wave_calls[5][2] == 4
+    assert wave_calls[5][0] == 1 and wave_calls[5][1] == 2 and wave_calls[5][2] == 2
     assert {s["jxb_id"] for s in completed_selected} == {"J_KEEP", "J_NEW1", "J_NEW2"}
 
 
@@ -972,3 +972,332 @@ def test_webview_priority_queue_retry_after_and_straggler_cutoff(node: str):
     assert by_id["E_SLOW"]["straggler_cut"] is True
     assert by_id["E_SLOW"]["timed_out"] is True
     assert by_id["E_SLOW"]["retryable"] is True
+
+
+def test_webview_anti_risk_classification_and_in_wave_short_circuit(node: str):
+    harness = r"""
+    const fixture = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    const fields = { xkxnm: '2026', xkxqm: '1', xkkz_id: 'XK' };
+    const document = { getElementById: (id) => ({ value: fields[id] || '' }) };
+    const location = { search: '?gnmkdm=N253512' };
+    const dispatched = [];
+    const fetch = (url, options) => new Promise((resolve) => {
+      const params = new URLSearchParams(options.body);
+      const jxb = params.get('jxb_ids');
+      dispatched.push(jxb);
+      const spec = fixture.specs[jxb] || { delay: 10, status: 200, body: '{"flag":"1","msg":"ok"}' };
+      setTimeout(() => {
+        resolve({
+          ok: spec.status >= 200 && spec.status < 300,
+          status: spec.status,
+          redirected: Boolean(spec.redirected),
+          url: spec.url || url,
+          headers: { get: (h) => (h.toLowerCase() === 'retry-after' ? (spec.retryAfter || '') : '') },
+          text: async () => spec.body,
+        });
+      }, spec.delay || 10);
+    });
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const run = new AsyncFunction('document', 'location', 'fetch', fixture.script);
+    run(document, location, fetch).then((result) => {
+      process.stdout.write(JSON.stringify({ result, dispatched }));
+    }).catch((err) => {
+      console.error(err);
+      process.exitCode = 1;
+    });
+    """
+
+    class _Portal:
+        def __init__(self, specs):
+            self.specs = specs
+            self.dispatched = []
+
+        def evaluate_async_js(self, script, timeout_sec):
+            completed = subprocess.run(
+                [node, "-e", harness],
+                input=json.dumps({"script": script, "specs": self.specs}),
+                capture_output=True,
+                encoding="utf-8",
+                check=True,
+                timeout=min(timeout_sec, 6),
+            )
+            out = json.loads(completed.stdout)
+            self.dispatched = out["dispatched"]
+            return out["result"]
+
+    # Case 1: In-wave short-circuit on not_open_yet stops remaining queued items from hitting the server!
+    p_not_open = _Portal(
+        {
+            "E1": {"delay": 10, "status": 200, "body": json.dumps({"flag": "0", "msg": "当前不在选课时间范围内"})},
+            "E2": {"delay": 30, "status": 200, "body": json.dumps({"flag": "0", "msg": "当前不在选课时间范围内"})},
+            "E3": {"delay": 10, "status": 200, "body": json.dumps({"flag": "1", "msg": "ok"})},
+            "E4": {"delay": 10, "status": 200, "body": json.dumps({"flag": "1", "msg": "ok"})},
+        }
+    )
+    res_no = ShuPortalBridge(p_not_open).execute_round2_grab_wave(
+        drops=[],
+        enrolls=[
+            {"jxb_id": f"E{i}", "do_jxb_id": f"E{i}", "kch_id": f"K{i}", "kcmc": f"c{i}", "blocked_by": []}
+            for i in range(1, 5)
+        ],
+        stagger_ms=0,
+        max_concurrency=2,
+        straggler_grace_ms=0,
+    )
+    assert "E3" not in p_not_open.dispatched
+    assert "E4" not in p_not_open.dispatched
+    by_id_no = {r["jxb_id"]: r for r in res_no["enroll_results"]}
+    assert by_id_no["E1"]["not_open_yet"] is True
+    assert by_id_no["E3"]["skipped_wave_halt"] is True
+    assert by_id_no["E4"]["skipped_wave_halt"] is True
+
+    # Case 2: Non-login 403 -> rate_limited; business 频繁 -> rate_limited; CAPTCHA/WAF -> risk_blocked; code=4 -> validation_error
+    for spec_name, specs, check_fn in [
+        (
+            "403_rate_limit",
+            {"E1": {"status": 403, "body": "<html>Forbidden by Nginx</html>"}},
+            lambda r: r["rate_limited"] is True and not r.get("risk_blocked"),
+        ),
+        (
+            "403_waf_captcha",
+            {"E1": {"status": 403, "body": "<html>安全拦截：请完成人机验证</html>"}},
+            lambda r: r["risk_blocked"] is True and r["retryable"] is False,
+        ),
+        (
+            "json_frequent",
+            {"E1": {"status": 200, "body": json.dumps({"flag": "0", "msg": "操作过于频繁，请稍后再试"})}},
+            lambda r: r["rate_limited"] is True,
+        ),
+        (
+            "json_captcha",
+            {"E1": {"status": 200, "body": json.dumps({"flag": "0", "msg": "请输入图形验证码后继续"})}},
+            lambda r: r["risk_blocked"] is True and r["retryable"] is False,
+        ),
+        (
+            "json_illegal",
+            {"E1": {"status": 200, "body": json.dumps({"flag": "0", "msg": "非法操作，校验未通过"})}},
+            lambda r: r["validation_error"] is True and r["needs_refresh"] is True,
+        ),
+    ]:
+        p = _Portal(specs)
+        out = ShuPortalBridge(p).execute_round2_grab_wave(
+            drops=[],
+            enrolls=[{"jxb_id": "E1", "do_jxb_id": "E1", "kch_id": "K1", "kcmc": "c1", "blocked_by": []}],
+            stagger_ms=0,
+            max_concurrency=1,
+            straggler_grace_ms=0,
+        )
+        assert check_fn(out["enroll_results"][0]), f"failed classification case {spec_name}: {out}"
+
+    # Drop code=4 must carry validation_error=True
+    p_drop4 = _Portal({"D1": {"status": 200, "body": "4"}})
+    out_d4 = ShuPortalBridge(p_drop4).execute_round2_grab_wave(
+        drops=[{"jxb_id": "D1", "do_jxb_id": "D1", "kch_id": "K1"}],
+        enrolls=[],
+        stagger_ms=0,
+        max_concurrency=1,
+        straggler_grace_ms=0,
+    )
+    assert out_d4["drop_results"][0]["validation_error"] is True
+    assert out_d4["drop_results"][0]["needs_refresh"] is True
+
+
+def test_not_open_yet_switches_to_single_probe_and_bursts_immediately_on_open(monkeypatch):
+    slept = []
+    monkeypatch.setattr("shucoursehelper.round2_grabber.time.sleep", lambda _: None)
+    monkeypatch.setattr(
+        Round2GrabEngine,
+        "_sleep_cancellable",
+        lambda self, task, seconds, deadline: slept.append(seconds),
+    )
+
+    c1 = _course("J1", "K1", "星期一第1-2节{1-16周}", desire="must")
+    c2 = _course("J2", "K2", "星期二第1-2节{1-16周}", desire="normal")
+    c3 = _course("J3", "K3", "星期三第1-2节{1-16周}", desire="normal")
+    wave_shapes = []
+
+    class _NotOpenBridge:
+        def __init__(self):
+            self.wave = 0
+            self.selected = []
+
+        def fetch_selected_courses(self, **_kw):
+            return list(self.selected)
+
+        def fetch_course_classes_by_code(self, _kch, **_kw):
+            return {}
+
+        def execute_round2_grab_wave(self, *, drops, enrolls, max_concurrency=2, **_kw):
+            self.wave += 1
+            wave_shapes.append((len(drops), len(enrolls), max_concurrency))
+            if self.wave <= 3:
+                # Portal still closed for waves 1..3
+                res = [{"jxb_id": enrolls[0]["jxb_id"], "ok": False, "retryable": True, "not_open_yet": True, "msg": "尚未开始选课"}]
+                for extra in enrolls[1:]:
+                    res.append({"jxb_id": extra["jxb_id"], "ok": False, "retryable": True, "skipped_wave_halt": True})
+                return {"drop_results": [], "enroll_results": res}
+            # Wave 4+: portal opens!
+            out = []
+            for e in enrolls:
+                self.selected.append({"jxb_id": e["jxb_id"], "kch_id": e["kch_id"]})
+                out.append({"jxb_id": e["jxb_id"], "ok": True, "flag": "1", "msg": "选课成功"})
+            return {"drop_results": [], "enroll_results": out}
+
+    bridge = _NotOpenBridge()
+    engine = Round2GrabEngine(
+        get_bridge=lambda: bridge,
+        resolve_targets=lambda ids: [c for c in (c1, c2, c3) if c.jxb_id in ids],
+    )
+    res = engine.start(jxb_ids=["J1", "J2", "J3"], target_epoch=None, background=False)
+    st = res["status"]
+    assert st["summary"]["ok"] is True
+    # Wave 1 sends batch with default conc=2; waves 2..4 MUST drop to single-probe (1 enroll, conc=1);
+    # once wave 4 succeeds on J1, wave 5 immediately restores conc=2 for remaining J2 & J3!
+    assert wave_shapes[0] == (0, 3, 2)
+    assert wave_shapes[1] == (0, 1, 1)
+    assert wave_shapes[2] == (0, 1, 1)
+    assert wave_shapes[3] == (0, 1, 1)
+    assert wave_shapes[4] == (0, 2, 2)
+    # Skipped wave-halt items in wave 1 must NOT inflate total_requests (1+1+1+1+2 = 6)
+    assert st["total_requests"] == 6
+    # Progressive gentle backoff on not_open_yet (>= 0.35s, escalating by wave 3)
+    assert slept[0] >= 0.35
+    assert slept[2] > slept[0]
+
+
+def test_risk_circuit_breakers_and_safe_parameter_clamping(monkeypatch):
+    slept = []
+    monkeypatch.setattr("shucoursehelper.round2_grabber.time.sleep", lambda _: None)
+    monkeypatch.setattr(
+        Round2GrabEngine,
+        "_sleep_cancellable",
+        lambda self, task, seconds, deadline: slept.append(seconds),
+    )
+
+    c1 = _course("J1", "K1", "星期一第1-2节{1-16周}")
+    c2 = _course("J2", "K2", "星期二第1-2节{1-16周}")
+
+    # 1. Immediate circuit-break on CAPTCHA / WAF risk_blocked (and skips rollback!)
+    class _CaptchaBridge:
+        def __init__(self):
+            self.waves = 0
+
+        def fetch_selected_courses(self, **_kw):
+            return []
+
+        def fetch_course_classes_by_code(self, _kch, **_kw):
+            return {}
+
+        def execute_round2_grab_wave(self, *, drops, enrolls, **_kw):
+            self.waves += 1
+            return {
+                "drop_results": [],
+                "enroll_results": [
+                    {"jxb_id": enrolls[0]["jxb_id"], "ok": False, "retryable": False, "risk_blocked": True, "msg": "请完成人机验证"}
+                ],
+            }
+
+    b_cap = _CaptchaBridge()
+    e_cap = Round2GrabEngine(get_bridge=lambda: b_cap, resolve_targets=lambda _ids: [c1, c2])
+    # Also verify aggressive caller settings get clamped safely (conc<=4, advance<=1000, duration<=600)
+    r_cap = e_cap.start(
+        jxb_ids=["J1", "J2"],
+        target_epoch=None,
+        advance_ms=5000,
+        max_duration_sec=3600,
+        max_concurrency=99,
+        background=False,
+    )
+    st_cap = r_cap["status"]
+    assert st_cap["advance_ms"] == 1000
+    assert st_cap["max_duration_sec"] == 600
+    assert st_cap["max_concurrency"] == 4
+    assert b_cap.waves == 1
+    assert st_cap["risk_stopped"] is True
+    assert st_cap["summary"]["risk_stopped"] is True
+    assert st_cap["summary"]["ok"] is False
+    assert "人机验证" in st_cap["summary"]["risk_stop_reason"]
+
+    # 2. Circuit-break after 3 consecutive validation_error waves (code=4 / 非法操作)
+    class _ValidationBridge:
+        def __init__(self):
+            self.concurrencies = []
+
+        def fetch_selected_courses(self, **_kw):
+            return []
+
+        def fetch_course_classes_by_code(self, _kch, **_kw):
+            return {}
+
+        def execute_round2_grab_wave(self, *, drops, enrolls, max_concurrency=2, **_kw):
+            self.concurrencies.append(max_concurrency)
+            return {
+                "drop_results": [],
+                "enroll_results": [
+                    {"jxb_id": enrolls[0]["jxb_id"], "ok": False, "retryable": True, "needs_refresh": True, "validation_error": True, "msg": "非法操作"}
+                ],
+            }
+
+    b_val = _ValidationBridge()
+    e_val = Round2GrabEngine(get_bridge=lambda: b_val, resolve_targets=lambda _ids: [c1, c2])
+    r_val = e_val.start(jxb_ids=["J1", "J2"], target_epoch=None, background=False)
+    assert len(b_val.concurrencies) == 3
+    assert b_val.concurrencies == [2, 1, 1]
+    assert r_val["status"]["summary"]["risk_stopped"] is True
+    assert "校验" in r_val["status"]["summary"]["risk_stop_reason"]
+
+    # 3. Circuit-break after 5 consecutive rate_limited (429/403/频繁) waves with escalating backoff
+    slept.clear()
+
+    class _SustainedRateLimitBridge:
+        def __init__(self):
+            self.waves = 0
+
+        def fetch_selected_courses(self, **_kw):
+            return []
+
+        def fetch_course_classes_by_code(self, _kch, **_kw):
+            return {}
+
+        def execute_round2_grab_wave(self, *, drops, enrolls, **_kw):
+            self.waves += 1
+            return {
+                "drop_results": [],
+                "enroll_results": [
+                    {"jxb_id": enrolls[0]["jxb_id"], "ok": False, "retryable": True, "congestion": True, "rate_limited": True, "msg": "HTTP 403"}
+                ],
+            }
+
+    b_rl = _SustainedRateLimitBridge()
+    e_rl = Round2GrabEngine(get_bridge=lambda: b_rl, resolve_targets=lambda _ids: [c1])
+    r_rl = e_rl.start(jxb_ids=["J1"], target_epoch=None, background=False)
+    assert b_rl.waves == 5
+    assert r_rl["status"]["summary"]["risk_stopped"] is True
+    assert len(slept) == 4 and slept[3] > slept[0] >= 1.2
+
+    # 4. Circuit-break after 2 consecutive auth_expired waves
+    class _AuthExpiredBridge:
+        def __init__(self):
+            self.waves = 0
+
+        def fetch_selected_courses(self, **_kw):
+            return []
+
+        def fetch_course_classes_by_code(self, _kch, **_kw):
+            return {}
+
+        def execute_round2_grab_wave(self, *, drops, enrolls, **_kw):
+            self.waves += 1
+            return {
+                "drop_results": [],
+                "enroll_results": [
+                    {"jxb_id": enrolls[0]["jxb_id"], "ok": False, "retryable": True, "auth_expired": True, "msg": "HTTP 401"}
+                ],
+            }
+
+    b_auth = _AuthExpiredBridge()
+    e_auth = Round2GrabEngine(get_bridge=lambda: b_auth, resolve_targets=lambda _ids: [c1])
+    r_auth = e_auth.start(jxb_ids=["J1"], target_epoch=None, background=False)
+    assert b_auth.waves == 2
+    assert r_auth["status"]["summary"]["risk_stopped"] is True
+    assert "登录态" in r_auth["status"]["summary"]["risk_stop_reason"]

@@ -1253,10 +1253,10 @@ class HelperAPI:
         target_time_iso: str = "",
         arrangement_rank: int | None = None,
         advance_ms: int = 0,
-        max_duration_sec: int = 300,
+        max_duration_sec: int = 180,
         drop_unmatched: bool = True,
         rollback_on_failure: bool = True,
-        max_concurrency: int = 4,
+        max_concurrency: int = 2,
     ) -> dict[str, Any]:
         if not self.bridge:
             return {"ok": False, "error": "教务页尚未就绪，请先进入教务并打开选课页面"}
@@ -1279,10 +1279,10 @@ class HelperAPI:
                 target_epoch=target_epoch,
                 arrangement_rank=arrangement_rank,
                 advance_ms=int(advance_ms or 0),
-                max_duration_sec=int(max_duration_sec or 300),
+                max_duration_sec=int(max_duration_sec or 180),
                 drop_unmatched=bool(drop_unmatched),
                 rollback_on_failure=bool(rollback_on_failure),
-                max_concurrency=int(max_concurrency or 4),
+                max_concurrency=int(max_concurrency or 2),
                 initial_plan=initial_plan,
                 background=True,
             )

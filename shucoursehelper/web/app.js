@@ -3020,8 +3020,8 @@
       return;
     }
     const advanceMs = Number(document.getElementById('grab-advance-ms')?.value || 0) || 0;
-    const durationSec = Number(document.getElementById('grab-duration-sec')?.value || 300) || 300;
-    const concurrency = Number(document.getElementById('grab-concurrency')?.value || 4) || 4;
+    const durationSec = Number(document.getElementById('grab-duration-sec')?.value || 180) || 180;
+    const concurrency = Number(document.getElementById('grab-concurrency')?.value || 2) || 2;
     const dropUnmatched = Boolean(document.getElementById('grab-drop-unmatched')?.checked);
     const rollbackOnFailure = Boolean(document.getElementById('grab-rollback')?.checked);
 
@@ -3145,24 +3145,27 @@
       subline = '正在同步最新已选课表并预刷新教学班标识，即将零延迟触发';
       rightHtml = '<span class="mini-pill mini-p-mid">预热就绪</span>';
     } else if (st.status === 'running') {
-      const outage = st.health_state === 'outage_404' || st.health_state === 'congested' || st.health_state === 'rate_limited' || st.health_state === 'auth_warning';
+      const outage = st.health_state === 'outage_404' || st.health_state === 'congested' || st.health_state === 'rate_limited' || st.health_state === 'auth_warning' || st.health_state === 'risk_stopped';
       bannerCls = outage ? 'state-outage' : 'state-running';
       const healthLabel = {
-        healthy: '服务正常 · 全速并发执行中',
-        not_open: '尚未开放 · 高频探测等待放行',
+        healthy: '服务正常 · 错峰并发执行中',
+        not_open: st.in_probe_mode
+          ? `尚未开放 · 单探针低频探测中（间隔 ${st.current_backoff_ms}ms）`
+          : '尚未开放 · 等待教务放行',
         outage_404: st.in_probe_mode
           ? `网站 404 · 单探针抗压探测中（间隔 ${st.current_backoff_ms}ms）`
           : '检测到网站 404 · 自动重试中',
         congested: st.in_probe_mode
           ? `极高并发拥堵 · 单探针保护中（间隔 ${st.current_backoff_ms}ms）`
           : '教务高并发拥堵 · 自动重试中',
-        rate_limited: `触发 429 限流 · 自动退避中（间隔 ${st.current_backoff_ms}ms）`,
+        rate_limited: `触发限流/403 · 并发降至 1 退避中（间隔 ${st.current_backoff_ms}ms）`,
+        risk_stopped: '风控熔断 · 已自动停止以保护账号',
         auth_warning: '警告：登录态疑似失效，请检查教务页！',
-      }[st.health_state] || '高速抢课执行中';
+      }[st.health_state] || '抢课执行中';
       headline = healthLabel;
-      subline = `目标方案 #${st.arrangement_rank || '-'} · 恢复后将瞬时全速补齐剩余课程`;
+      subline = `目标方案 #${st.arrangement_rank || '-'} · 恢复后将自动补齐剩余课程（当前并发 ${st.current_concurrency || 1}）`;
       rightHtml = `<span class="mini-pill ${outage ? 'mini-conflict' : 'mini-p-high'}">第 ${st.wave_count || 1} 轮</span>`;
-      if (footerHint) footerHint.textContent = `重试上限 ${st.max_duration_sec} 秒（结束后另需短时核验最终课表，≤ 6 秒）`;
+      if (footerHint) footerHint.textContent = `重试上限 ${st.max_duration_sec} 秒（遇风控/验证码将自动熔断保护）`;
     } else if (st.status === 'cancelling') {
       bannerCls = 'state-outage';
       headline = '正在安全停止抢课任务…';
@@ -3176,10 +3179,16 @@
     } else if (st.status === 'completed') {
       const ok = Boolean(st.summary?.ok);
       const verified = st.summary?.verified !== false;
+      const riskStopped = Boolean(st.summary?.risk_stopped);
       const grabSec = ((st.summary?.grab_elapsed_ms ?? st.summary?.total_elapsed_ms ?? 0) / 1000).toFixed(2);
       const verifySec = ((st.summary?.verify_elapsed_ms ?? 0) / 1000).toFixed(2);
       bannerCls = ok ? 'state-done' : 'state-outage';
-      if (!verified) {
+      if (riskStopped) {
+        headline = '抢课已触发风控熔断并自动停止';
+        subline = `${st.summary?.risk_stop_reason || '检测到限流/校验/风控拦截'} · 执行 ${grabSec}s · 请打开教务页确认状态`;
+        rightHtml = '<span class="mini-pill mini-conflict">风控熔断</span>';
+        if (footerHint) footerHint.textContent = '为保护账号安全已提前熔断并跳过自动回滚，请返回教务页核对';
+      } else if (!verified) {
         headline = '抢课已结束，但最终课表核验失败（存在待核验项）';
         subline = `执行阶段 ${grabSec}s · 核验阶段 ${verifySec}s（查询失败）· 请打开教务页核对实际选课结果`;
         rightHtml = '<span class="mini-pill mini-p-mid">待核验</span>';

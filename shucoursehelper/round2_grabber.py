@@ -13,7 +13,18 @@ from typing import Any
 from .models import CourseClass
 from .schedule_parser import parse_schedule, slots_conflict
 
-_CONGESTION_BACKOFFS_S = (0.35, 0.60, 1.00, 1.40, 1.60)
+_CONGESTION_BACKOFFS_S = (0.45, 0.80, 1.25, 1.80, 2.50)
+_RATE_LIMIT_BACKOFFS_S = (1.50, 2.50, 4.00, 6.00, 8.00)
+_NOT_OPEN_BACKOFFS_S = (0.45, 0.55, 0.80, 1.05, 1.35)
+_MAX_CONSECUTIVE_RATE_LIMIT_WAVES = 5
+_MAX_CONSECUTIVE_VALIDATION_WAVES = 3
+_MAX_CONSECUTIVE_AUTH_WAVES = 2
+_DEFAULT_MAX_CONCURRENCY = 2
+_MAX_ALLOWED_CONCURRENCY = 4
+_DEFAULT_MAX_DURATION_SEC = 180
+_MAX_ALLOWED_DURATION_SEC = 600
+_MAX_ALLOWED_ADVANCE_MS = 1000
+_WAVE_STAGGER_MS = 140
 _MAX_EVENTS = 160
 
 
@@ -199,11 +210,11 @@ class Round2GrabEngine:
             "target_epoch": None,
             "target_time": "",
             "advance_ms": 0,
-            "max_duration_sec": 300,
+            "max_duration_sec": _DEFAULT_MAX_DURATION_SEC,
             "drop_unmatched": True,
             "rollback_on_failure": True,
-            "max_concurrency": 4,
-            "current_concurrency": 4,
+            "max_concurrency": _DEFAULT_MAX_CONCURRENCY,
+            "current_concurrency": _DEFAULT_MAX_CONCURRENCY,
             "server_offset_ms": None,
             "wave_count": 0,
             "total_requests": 0,
@@ -212,10 +223,15 @@ class Round2GrabEngine:
             "rate_limit_count": 0,
             "timeout_count": 0,
             "consecutive_congestion_waves": 0,
+            "not_open_waves": 0,
+            "consecutive_rate_limit_waves": 0,
+            "consecutive_validation_waves": 0,
             "in_probe_mode": False,
             "current_backoff_ms": 0,
             "health_state": "healthy",
             "auth_warning": False,
+            "risk_stopped": False,
+            "risk_stop_reason": "",
             "plan": None,
             "drops": [],
             "enrolls": [],
@@ -263,10 +279,10 @@ class Round2GrabEngine:
         target_epoch: float | None,
         arrangement_rank: int | None = None,
         advance_ms: int = 0,
-        max_duration_sec: int = 300,
+        max_duration_sec: int = _DEFAULT_MAX_DURATION_SEC,
         drop_unmatched: bool = True,
         rollback_on_failure: bool = True,
-        max_concurrency: int = 4,
+        max_concurrency: int = _DEFAULT_MAX_CONCURRENCY,
         initial_plan: dict[str, Any] | None = None,
         background: bool = True,
     ) -> dict[str, Any]:
@@ -275,9 +291,9 @@ class Round2GrabEngine:
             return {"ok": False, "error": "教务页尚未就绪，请先进入教务并打开选课页面"}
 
         targets = self._resolve_targets(jxb_ids)
-        clean_advance = max(0, min(2000, int(advance_ms or 0)))
-        clean_duration = max(15, min(1800, int(max_duration_sec or 300)))
-        clean_conc = max(1, min(6, int(max_concurrency or 4)))
+        clean_advance = max(0, min(_MAX_ALLOWED_ADVANCE_MS, int(advance_ms or 0)))
+        clean_duration = max(15, min(_MAX_ALLOWED_DURATION_SEC, int(max_duration_sec or _DEFAULT_MAX_DURATION_SEC)))
+        clean_conc = max(1, min(_MAX_ALLOWED_CONCURRENCY, int(max_concurrency or _DEFAULT_MAX_CONCURRENCY)))
         now = time.time()
         effective_epoch = float(target_epoch) if target_epoch is not None else now
 
@@ -470,16 +486,17 @@ class Round2GrabEngine:
                     return
                 target_epoch = float(self._state["target_epoch"] or time.time())
                 advance_ms = int(self._state["advance_ms"] or 0)
-                max_duration_sec = int(self._state["max_duration_sec"] or 300)
+                max_duration_sec = int(self._state["max_duration_sec"] or _DEFAULT_MAX_DURATION_SEC)
                 drop_unmatched = bool(self._state["drop_unmatched"])
                 rollback_on_failure = bool(self._state["rollback_on_failure"])
-                base_concurrency = int(self._state["max_concurrency"] or 4)
+                base_concurrency = int(self._state["max_concurrency"] or _DEFAULT_MAX_CONCURRENCY)
 
             fire_at = target_epoch - (advance_ms / 1000.0)
             prewarm_lead_s = 12.0
             last_keepalive_mono = time.monotonic()
+            keepalive_interval_s = random.uniform(42.0, 48.0)
 
-            # Stage 1: Armed countdown with periodic session keep-alive
+            # Stage 1: Armed countdown with periodic jittered session keep-alive
             while self._can_submit(task):
                 remaining_to_prewarm = (fire_at - prewarm_lead_s) - time.time()
                 if remaining_to_prewarm <= 0:
@@ -489,8 +506,9 @@ class Round2GrabEngine:
                 if not self._can_submit(task):
                     break
                 now_mono = time.monotonic()
-                if now_mono - last_keepalive_mono >= 45.0:
+                if now_mono - last_keepalive_mono >= keepalive_interval_s:
                     last_keepalive_mono = now_mono
+                    keepalive_interval_s = random.uniform(42.0, 48.0)
                     self._probe_clock_keepalive(task, bridge)
 
             if not self._can_submit(task):
@@ -543,7 +561,9 @@ class Round2GrabEngine:
             )
 
             # Stage 4: Optional safe rollback for dropped courses whose replacements all failed
-            if rollback_on_failure and self._can_submit(task):
+            with self._lock:
+                skip_rollback = bool(self._state.get("risk_stopped") or self._state.get("auth_warning"))
+            if rollback_on_failure and not skip_rollback and self._can_submit(task):
                 self._attempt_rollbacks(task, bridge, deadline_mono)
 
             grab_elapsed_ms = int(round((time.monotonic() - run_start_mono) * 1000))
@@ -702,6 +722,16 @@ class Round2GrabEngine:
             jxb_id = item["jxb_id"]
             if not kch_id or kch_id in seen_kch:
                 continue
+            # Pace prewarm lookups gently (180-260ms jitter) when budget allows so we avoid a read spike before T=0.
+            if seen_kch and budget_s >= 1.2:
+                pause_s = min(random.uniform(0.18, 0.26), max(0.0, budget_s - 0.85))
+                if pause_s > 0.01:
+                    task.cancel_event.wait(timeout=pause_s)
+                    if not self._can_submit(task):
+                        return
+                    budget_s = prewarm_deadline - time.time()
+                    if budget_s < 0.7:
+                        break
             seen_kch.add(kch_id)
             req_t = min(2.5, max(0.5, budget_s - 0.2))
             outer_t = min(3.2, max(1.0, budget_s))
@@ -769,6 +799,7 @@ class Round2GrabEngine:
         suppressed_congestion_logs = 0
         current_concurrency = max(1, base_concurrency)
         ramping_from_rate_limit = False
+        consecutive_auth_waves = 0
 
         while self._can_submit(task):
             remaining_ms = int((deadline_mono - time.monotonic()) * 1000)
@@ -806,7 +837,14 @@ class Round2GrabEngine:
                 done_drop_ids = {d["jxb_id"] for d in self._state["drops"] if d["status"] == "done"}
                 pending_drop_ids = {d["jxb_id"] for d in pending_drops}
                 consec_cong = self._state["consecutive_congestion_waves"]
-                probe_mode = consec_cong >= 2
+                not_open_waves = self._state["not_open_waves"]
+                consec_val = self._state["consecutive_validation_waves"]
+                probe_mode = (
+                    consec_cong >= 2
+                    or not_open_waves >= 1
+                    or consec_val >= 1
+                    or consecutive_auth_waves >= 1
+                )
                 self._state["in_probe_mode"] = probe_mode
                 wave_num = self._state["wave_count"] + 1
                 self._state["wave_count"] = wave_num
@@ -833,7 +871,7 @@ class Round2GrabEngine:
                         if all(b in pending_drop_ids for b in remaining_blockers):
                             wave_enrolls.append({**e, "blocked_by": remaining_blockers})
                     wave_concurrency = max(1, min(base_concurrency, current_concurrency))
-                    wave_stagger = 40 if len(wave_drops) + len(wave_enrolls) > 1 else 0
+                    wave_stagger = _WAVE_STAGGER_MS if len(wave_drops) + len(wave_enrolls) > 1 else 0
 
                 self._state["current_concurrency"] = wave_concurrency
                 base_req_timeout = 7500 if self._state["timeout_count"] >= 2 else 5000
@@ -882,12 +920,16 @@ class Round2GrabEngine:
             any_404 = False
             any_congestion = False
             any_rate_limit = False
+            any_risk_blocked = False
+            risk_block_msg = ""
+            any_validation_error = False
             any_not_open = False
             any_timeout = False
             any_auth_expired = False
             max_retry_after_ms = 0
             refresh_kch_needed: set[str] = set()
             need_reconcile = False
+            circuit_break = False
 
             with self._lock:
                 if not self._owns_state_locked(task):
@@ -896,6 +938,8 @@ class Round2GrabEngine:
                 enroll_by_id = {e["jxb_id"]: e for e in self._state["enrolls"]}
 
                 for res in drop_results:
+                    if res.get("skipped_wave_halt"):
+                        continue
                     jxb_id = str(res.get("jxb_id") or "")
                     item = drop_by_id.get(jxb_id)
                     if not item:
@@ -916,6 +960,13 @@ class Round2GrabEngine:
                             phase="drop", level="ok", name=item["name"], kch_id=item["kch_id"],
                             ok=True, msg=item["last_msg"] or "退课成功",
                             elapsed_ms=item["elapsed_ms"], wave=wave_num,
+                        )
+                    elif res.get("risk_blocked"):
+                        any_risk_blocked = True
+                        risk_block_msg = risk_block_msg or item["last_msg"] or "检测到教务安全拦截/验证码"
+                        self._append_event_locked(
+                            phase="drop", level="err", name=item["name"], kch_id=item["kch_id"],
+                            ok=False, msg=item["last_msg"], elapsed_ms=item["elapsed_ms"], wave=wave_num,
                         )
                     elif res.get("permanent"):
                         item["status"] = "failed_permanent"
@@ -946,18 +997,20 @@ class Round2GrabEngine:
                             self._state["congestion_count"] += 1
                         elif res.get("not_open_yet"):
                             any_not_open = True
-                            any_non_congestion = True
                         elif res.get("auth_expired"):
                             any_auth_expired = True
                             self._state["auth_warning"] = True
-                        elif res.get("needs_refresh"):
-                            any_non_congestion = True
+                        elif res.get("needs_refresh") or res.get("validation_error"):
+                            if res.get("validation_error"):
+                                any_validation_error = True
+                            else:
+                                any_non_congestion = True
                             need_reconcile = True
 
                 still_pending_drops = any(d["status"] == "pending" for d in self._state["drops"])
 
                 for res in enroll_results:
-                    if res.get("skipped_waiting_drop"):
+                    if res.get("skipped_waiting_drop") or res.get("skipped_wave_halt"):
                         continue
                     jxb_id = str(res.get("jxb_id") or "")
                     item = enroll_by_id.get(jxb_id)
@@ -979,6 +1032,13 @@ class Round2GrabEngine:
                             phase="enroll", level="ok", name=item["name"], kch_id=item["kch_id"],
                             ok=True, msg=item["last_msg"] or "选课成功",
                             elapsed_ms=item["elapsed_ms"], wave=wave_num,
+                        )
+                    elif res.get("risk_blocked"):
+                        any_risk_blocked = True
+                        risk_block_msg = risk_block_msg or item["last_msg"] or "检测到教务安全拦截/验证码"
+                        self._append_event_locked(
+                            phase="enroll", level="err", name=item["name"], kch_id=item["kch_id"],
+                            ok=False, msg=item["last_msg"], elapsed_ms=item["elapsed_ms"], wave=wave_num,
                         )
                     elif res.get("full"):
                         item["status"] = "failed_full"
@@ -1043,12 +1103,14 @@ class Round2GrabEngine:
                             self._state["congestion_count"] += 1
                         elif res.get("not_open_yet"):
                             any_not_open = True
-                            any_non_congestion = True
                         elif res.get("auth_expired"):
                             any_auth_expired = True
                             self._state["auth_warning"] = True
-                        elif res.get("needs_refresh"):
-                            any_non_congestion = True
+                        elif res.get("needs_refresh") or res.get("validation_error"):
+                            if res.get("validation_error"):
+                                any_validation_error = True
+                            else:
+                                any_non_congestion = True
                             if item["kch_id"]:
                                 refresh_kch_needed.add(item["kch_id"])
 
@@ -1056,63 +1118,151 @@ class Round2GrabEngine:
                     e["status"] == "pending" for e in self._state["enrolls"]
                 )
 
-                # Adaptive health & backoff:
-                # 1) Auth expiry & HTTP 429 rate limits ALWAYS take precedence over partial progress!
-                if any_auth_expired:
+                # Adaptive health, backoff & anti-risk-control circuit breakers:
+                # Strict precedence: risk_blocked > auth_expired > rate_limited > validation_error > progress > not_open > congestion
+                if any_risk_blocked:
+                    reason = risk_block_msg or "检测到教务验证码/安全拦截，已自动熔断保护账号"
+                    self._state["risk_stopped"] = True
+                    self._state["risk_stop_reason"] = reason
+                    self._state["health_state"] = "risk_stopped"
+                    self._state["current_concurrency"] = 1
+                    self._append_event_locked(
+                        phase="wave", level="err", name="风控熔断", kch_id="", ok=False,
+                        msg=f"{reason}，已立即停止后续请求，请返回教务页人工确认！", wave=wave_num,
+                    )
+                    wait_s = 0.0
+                    circuit_break = True
+                elif any_auth_expired:
+                    consecutive_auth_waves += 1
                     self._state["consecutive_congestion_waves"] += 1
                     self._state["health_state"] = "auth_warning"
-                    self._append_event_locked(
-                        phase="wave", level="err", name=f"第 {wave_num} 轮", kch_id="", ok=False,
-                        msg="教务登录态疑似失效，请立即检查教务页登录状态！", wave=wave_num,
-                    )
-                    wait_s = 1.5
+                    current_concurrency = 1
+                    self._state["current_concurrency"] = 1
+                    self._state["in_probe_mode"] = True
+                    if consecutive_auth_waves >= _MAX_CONSECUTIVE_AUTH_WAVES:
+                        reason = "教务登录态连续失效，已自动熔断停止，请重新登录后重试"
+                        self._state["risk_stopped"] = True
+                        self._state["risk_stop_reason"] = reason
+                        self._append_event_locked(
+                            phase="wave", level="err", name="登录失效熔断", kch_id="", ok=False,
+                            msg=reason, wave=wave_num,
+                        )
+                        wait_s = 0.0
+                        circuit_break = True
+                    else:
+                        self._append_event_locked(
+                            phase="wave", level="err", name=f"第 {wave_num} 轮", kch_id="", ok=False,
+                            msg="教务登录态疑似失效，已降为单探针并将在 2 秒后复核（连续失效将自动停止）", wave=wave_num,
+                        )
+                        wait_s = 2.0 + random.uniform(0.0, 0.4)
                 elif any_rate_limit:
+                    consecutive_auth_waves = 0
+                    self._state["not_open_waves"] = 0
+                    self._state["consecutive_validation_waves"] = 0
+                    self._state["consecutive_rate_limit_waves"] += 1
                     self._state["consecutive_congestion_waves"] += 1
                     self._state["health_state"] = "rate_limited"
                     ramping_from_rate_limit = True
                     current_concurrency = 1
                     self._state["current_concurrency"] = 1
-                    c = self._state["consecutive_congestion_waves"]
-                    base_wait = min(2.5, 1.0 + 0.35 * min(c, 4)) + random.uniform(0.0, 0.25)
-                    wait_s = max(base_wait, max_retry_after_ms / 1000.0) if max_retry_after_ms > 0 else base_wait
-                    ra_hint = f"（遵循 Retry-After {max_retry_after_ms / 1000:.1f}s）" if max_retry_after_ms > 0 else ""
-                    self._append_event_locked(
-                        phase="wave", level="warn", name=f"第 {wave_num} 轮", kch_id="", ok=False,
-                        msg=f"触发教务限流（429）{ra_hint}，并发降至 1 并在 {wait_s:.2f}s 后重试",
-                        wave=wave_num,
-                    )
-                elif any_progress or (probe_mode and any_non_congestion):
-                    if probe_mode and suppressed_congestion_logs:
+                    rl_waves = self._state["consecutive_rate_limit_waves"]
+                    if rl_waves >= _MAX_CONSECUTIVE_RATE_LIMIT_WAVES:
+                        reason = f"连续 {rl_waves} 轮触发教务限流/403/频繁提示，已自动熔断保护账号"
+                        self._state["risk_stopped"] = True
+                        self._state["risk_stop_reason"] = reason
+                        self._state["health_state"] = "risk_stopped"
                         self._append_event_locked(
-                            phase="wave", level="ok", name="服务恢复", kch_id="", ok=True,
-                            msg=f"教务接口已恢复正常（此前累计熬过 {suppressed_congestion_logs} 轮拥堵/404），恢复并发！",
+                            phase="wave", level="err", name="限流熔断", kch_id="", ok=False,
+                            msg=f"{reason}，请稍作等待后再操作", wave=wave_num,
+                        )
+                        wait_s = 0.0
+                        circuit_break = True
+                    else:
+                        base_wait = self._next_backoff(_RATE_LIMIT_BACKOFFS_S, rl_waves)
+                        wait_s = max(base_wait, max_retry_after_ms / 1000.0) if max_retry_after_ms > 0 else base_wait
+                        ra_hint = f"（遵循 Retry-After {max_retry_after_ms / 1000:.1f}s）" if max_retry_after_ms > 0 else ""
+                        self._append_event_locked(
+                            phase="wave", level="warn", name=f"第 {wave_num} 轮", kch_id="", ok=False,
+                            msg=f"触发教务限流/403/频繁提示{ra_hint}，并发降至 1 并在 {wait_s:.2f}s 后重试（{rl_waves}/{_MAX_CONSECUTIVE_RATE_LIMIT_WAVES}）",
                             wave=wave_num,
                         )
+                elif any_validation_error and not any_progress:
+                    consecutive_auth_waves = 0
+                    self._state["not_open_waves"] = 0
+                    self._state["consecutive_rate_limit_waves"] = 0
+                    self._state["consecutive_validation_waves"] += 1
+                    val_waves = self._state["consecutive_validation_waves"]
+                    ramping_from_rate_limit = True
+                    current_concurrency = 1
+                    self._state["current_concurrency"] = 1
+                    self._state["in_probe_mode"] = True
+                    if val_waves >= _MAX_CONSECUTIVE_VALIDATION_WAVES:
+                        reason = f"连续 {val_waves} 轮触发教务校验/非法访问拦截，已自动熔断停止，请刷新教务页后重试"
+                        self._state["risk_stopped"] = True
+                        self._state["risk_stop_reason"] = reason
+                        self._state["health_state"] = "risk_stopped"
+                        self._append_event_locked(
+                            phase="wave", level="err", name="校验熔断", kch_id="", ok=False,
+                            msg=reason, wave=wave_num,
+                        )
+                        wait_s = 0.0
+                        circuit_break = True
+                    else:
+                        wait_s = 0.85 + random.uniform(0.0, 0.35)
+                        self._append_event_locked(
+                            phase="wave", level="warn", name=f"第 {wave_num} 轮", kch_id="", ok=False,
+                            msg=f"教务页面校验未通过，切单探针刷新标识并在 {wait_s:.2f}s 后重试（{val_waves}/{_MAX_CONSECUTIVE_VALIDATION_WAVES}）",
+                            wave=wave_num,
+                        )
+                elif any_progress or (probe_mode and any_non_congestion and not any_not_open):
+                    if probe_mode and (suppressed_congestion_logs or self._state["not_open_waves"] > 0):
+                        msg_hint = (
+                            f"教务已放行/恢复正常（此前累计熬过 {suppressed_congestion_logs} 轮拥堵/404），恢复并发补齐！"
+                            if suppressed_congestion_logs
+                            else "教务已开放放行，立即恢复并发补齐剩余课程！"
+                        )
+                        self._append_event_locked(
+                            phase="wave", level="ok", name="服务恢复", kch_id="", ok=True,
+                            msg=msg_hint, wave=wave_num,
+                        )
                         suppressed_congestion_logs = 0
+                    consecutive_auth_waves = 0
                     self._state["consecutive_congestion_waves"] = 0
+                    self._state["not_open_waves"] = 0
+                    self._state["consecutive_rate_limit_waves"] = 0
+                    self._state["consecutive_validation_waves"] = 0
                     self._state["in_probe_mode"] = False
-                    self._state["health_state"] = "not_open" if (any_not_open and not any_progress) else "healthy"
+                    self._state["health_state"] = "healthy"
                     if ramping_from_rate_limit:
-                        # Gradual concurrency ramp-up (+1 per clean wave) after HTTP 429 recovery
+                        # Gradual concurrency ramp-up (+1 per clean wave) after rate-limit/validation recovery
                         current_concurrency = min(base_concurrency, current_concurrency + 1)
                         if current_concurrency >= base_concurrency:
                             ramping_from_rate_limit = False
-                        wait_s = 0.18 if still_work else 0.0
+                        wait_s = (0.35 + random.uniform(0.0, 0.15)) if still_work else 0.0
                     else:
                         current_concurrency = base_concurrency
-                        wait_s = 0.04 if still_work else 0.0
+                        wait_s = (0.15 + random.uniform(0.0, 0.08)) if still_work else 0.0
                     self._state["current_concurrency"] = current_concurrency
                 elif any_not_open:
+                    consecutive_auth_waves = 0
                     self._state["consecutive_congestion_waves"] = 0
-                    self._state["in_probe_mode"] = False
+                    self._state["consecutive_rate_limit_waves"] = 0
+                    self._state["consecutive_validation_waves"] = 0
+                    self._state["not_open_waves"] += 1
+                    no_waves = self._state["not_open_waves"]
+                    self._state["in_probe_mode"] = True
                     self._state["health_state"] = "not_open"
-                    if wave_num == 1 or wave_num % 5 == 0:
+                    wait_s = self._next_backoff(_NOT_OPEN_BACKOFFS_S, no_waves)
+                    if no_waves <= 2 or no_waves % 5 == 0:
                         self._append_event_locked(
                             phase="wave", level="info", name=f"第 {wave_num} 轮", kch_id="", ok=False,
-                            msg="教务提示尚未到开放时间，保持高频探测…", wave=wave_num,
+                            msg=f"教务提示尚未到开放时间，单探针低频探测中（{int(wait_s * 1000)}ms 后继续）", wave=wave_num,
                         )
-                    wait_s = 0.22 + random.uniform(0.0, 0.06)
                 elif any_congestion and not any_non_congestion:
+                    consecutive_auth_waves = 0
+                    self._state["not_open_waves"] = 0
+                    self._state["consecutive_rate_limit_waves"] = 0
+                    self._state["consecutive_validation_waves"] = 0
                     self._state["consecutive_congestion_waves"] += 1
                     c = self._state["consecutive_congestion_waves"]
                     self._state["health_state"] = "outage_404" if any_404 else "congested"
@@ -1128,13 +1278,17 @@ class Round2GrabEngine:
                     else:
                         suppressed_congestion_logs += 1
                 else:
+                    consecutive_auth_waves = 0
                     self._state["consecutive_congestion_waves"] = 0
+                    self._state["not_open_waves"] = 0
+                    self._state["consecutive_rate_limit_waves"] = 0
+                    self._state["consecutive_validation_waves"] = 0
                     self._state["health_state"] = "healthy"
                     if ramping_from_rate_limit:
                         current_concurrency = min(base_concurrency, current_concurrency + 1)
                         if current_concurrency >= base_concurrency:
                             ramping_from_rate_limit = False
-                    wait_s = 0.25 + random.uniform(0.0, 0.08)
+                    wait_s = 0.30 + random.uniform(0.0, 0.12)
 
                 self._state["current_backoff_ms"] = int(round(wait_s * 1000))
 
@@ -1144,7 +1298,7 @@ class Round2GrabEngine:
                     e["status"] == "pending" and e["had_timeout"] for e in self._state["enrolls"]
                 )
 
-            if not still_work:
+            if circuit_break or not still_work:
                 break
 
             # Refresh stale do_jxb_id within remaining deadline
@@ -1163,10 +1317,14 @@ class Round2GrabEngine:
                 self._sleep_cancellable(task, wait_s, deadline_mono)
 
     @staticmethod
-    def _next_congestion_backoff(consecutive: int) -> float:
-        idx = max(0, min(len(_CONGESTION_BACKOFFS_S) - 1, consecutive - 1))
-        base = _CONGESTION_BACKOFFS_S[idx]
+    def _next_backoff(schedule: tuple[float, ...], consecutive: int) -> float:
+        idx = max(0, min(len(schedule) - 1, consecutive - 1))
+        base = schedule[idx]
         return base * random.uniform(0.85, 1.15)
+
+    @classmethod
+    def _next_congestion_backoff(cls, consecutive: int) -> float:
+        return cls._next_backoff(_CONGESTION_BACKOFFS_S, consecutive)
 
     def _sleep_cancellable(self, task: _GrabTask, seconds: float, deadline_mono: float) -> None:
         remaining = min(seconds, max(0.0, deadline_mono - time.monotonic()))
@@ -1327,8 +1485,8 @@ class Round2GrabEngine:
                 drops=[],
                 enrolls=rollback_payloads,
                 request_timeout_ms=min(4500, rem_ms),
-                stagger_ms=40,
-                max_concurrency=3,
+                stagger_ms=120,
+                max_concurrency=2,
                 wave_budget_ms=rem_ms,
             )
             for item in res.get("enroll_results") or []:
@@ -1471,9 +1629,12 @@ class Round2GrabEngine:
                 1 for e in enrolls if e["status"] == "unverified"
             )
             rollback_done = sum(1 for r in rollbacks if r["ok"])
+            risk_stopped = bool(self._state.get("risk_stopped"))
+            risk_stop_reason = str(self._state.get("risk_stop_reason") or "")
             all_ok = (
                 verification_ok
                 and (not was_cancelled)
+                and (not risk_stopped)
                 and (unverified_count == 0)
                 and (drop_done == len(drops))
                 and (enroll_done == len(enrolls))
@@ -1484,6 +1645,8 @@ class Round2GrabEngine:
                 "verified": verification_ok,
                 "verify_error": verify_error,
                 "unverified_count": unverified_count,
+                "risk_stopped": risk_stopped,
+                "risk_stop_reason": risk_stop_reason,
                 "kept_total": kept_total,
                 "drop_total": len(drops),
                 "drop_success": drop_done,
@@ -1498,6 +1661,7 @@ class Round2GrabEngine:
                 "wave_count": self._state["wave_count"],
                 "http_404_count": self._state["http_404_count"],
                 "congestion_count": self._state["congestion_count"],
+                "rate_limit_count": self._state["rate_limit_count"],
             }
             self._state["final_selected"] = final_selected
             self._state["status"] = "cancelled" if was_cancelled else "completed"
@@ -1508,6 +1672,11 @@ class Round2GrabEngine:
                 if verification_ok
                 else f" · 最终核验失败（待核验 {unverified_count} 项）"
             )
+            prefix = (
+                "已手动停止"
+                if was_cancelled
+                else (f"风控熔断停止（{risk_stop_reason}）" if risk_stopped else "抢课完成")
+            )
             self._append_event_locked(
                 phase="system",
                 level="ok" if all_ok else "warn",
@@ -1515,7 +1684,7 @@ class Round2GrabEngine:
                 kch_id="",
                 ok=all_ok,
                 msg=(
-                    f"{'已手动停止' if was_cancelled else '抢课完成'}：保留 {kept_total} 门 · "
+                    f"{prefix}：保留 {kept_total} 门 · "
                     f"退课 {drop_done}/{len(drops)} · 选课 {enroll_done}/{len(enrolls)}"
                     + (f"（{enroll_full} 门已满）" if enroll_full else "")
                     + f" · 共 {self._state['wave_count']} 轮 · 执行 {grab_elapsed_ms / 1000:.2f}s{verify_note}"

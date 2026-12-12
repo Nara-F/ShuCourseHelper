@@ -182,7 +182,7 @@ def _run_frontend(node: str, payload: dict) -> dict:
         [node, "-e", _NODE_HARNESS],
         input=json.dumps({"appJsPath": str(APP_JS), **payload}),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=True,
         timeout=5,
     )
@@ -394,7 +394,7 @@ def test_zero_capacity_renders_placeholder_without_slash_zero_and_preserves_save
             }
         ),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=True,
         timeout=5,
     )
@@ -494,7 +494,7 @@ process.stdout.write(JSON.stringify({
             }
         ),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=True,
         timeout=5,
     )
@@ -699,7 +699,7 @@ process.stdout.write(JSON.stringify({
             }
         ),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=True,
         timeout=5,
     )

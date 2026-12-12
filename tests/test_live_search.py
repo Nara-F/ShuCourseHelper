@@ -80,7 +80,7 @@ class _FixturePortal:
                 "statuses": self.statuses, "invalid_json": self.invalid_json,
             }),
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             check=True,
             timeout=min(timeout_sec, 5),
         )
@@ -333,7 +333,7 @@ def test_visible_page_scan_parses_capacity_across_dom_variants(node):
         [node, "-e", dom_harness],
         input=JS_SCAN_VISIBLE_PAGE,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=True,
         timeout=5,
     )

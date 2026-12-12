@@ -9,5 +9,6 @@ dist/
 build/
 *.egg-info/
 shucoursehelper/_recommender_native*.so
+shucoursehelper/_recommender_native*.pyd
 data/
 .DS_Store

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+umask 077
+
+launcher=$(readlink -f -- "$0")
+app_dir=$(dirname -- "$launcher")/../lib/shucoursehelper
+
+# The .deb bundles its Python dependencies, Arch supplies them via pacman.
+export PYTHONPATH="$app_dir/vendor"
+exec /usr/bin/python3 -B -s "$app_dir/run.py" "$@"

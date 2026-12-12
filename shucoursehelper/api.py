@@ -224,6 +224,7 @@ class HelperAPI:
     def __init__(self, storage: CourseStorage, portal: Any | None = None) -> None:
         self.storage = storage
         self.portal = portal
+        self.portal_error = "教务页尚未就绪"
         self.bridge = ShuPortalBridge(portal) if portal is not None else None
         self._busy_lock = threading.Lock()
         self._live_breakdown_lock = threading.Lock()
@@ -332,7 +333,7 @@ class HelperAPI:
     def _set_portal_visible(self, visible: bool) -> dict[str, Any]:
         portal = self.portal
         if portal is None:
-            return {"ok": False, "error": "教务页尚未就绪"}
+            return {"ok": False, "error": self.portal_error}
         try:
             if visible:
                 portal.show()
@@ -347,7 +348,7 @@ class HelperAPI:
 
     def get_portal_status(self) -> dict[str, Any]:
         if not self.bridge:
-            return {"connected": False, "ready": False, "error": "教务页尚未就绪"}
+            return {"connected": False, "ready": False, "error": self.portal_error}
         status = self.bridge.get_status()
         status["portal_visible"] = self._portal_visible
         return status

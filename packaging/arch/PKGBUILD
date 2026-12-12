@@ -1,0 +1,28 @@
+# Build in the local checkout with (cd packaging/arch && makepkg -si).
+pkgname=shucoursehelper
+pkgver=$(awk -F'"' '/^version = / {print $2; exit}' "$startdir/../../pyproject.toml")
+pkgrel=1
+pkgdesc='Shanghai University course planning assistant with an embedded WebKitGTK portal'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Nara-F/ShuCourseHelper'
+license=('custom')
+depends=('python>=3.10' 'python-pywebview>=6.2.1' 'python-pywebview<7' 'python-gobject'
+         'gtk3' 'webkit2gtk-4.1>=2.40' 'sqlite' 'gcc-libs' 'ca-certificates')
+makedepends=('python-setuptools')
+optdepends=('noto-fonts-cjk: Chinese font support')
+
+build() {
+    cd "$startdir/../.."
+    /usr/bin/python3 setup.py build_ext --build-lib "$srcdir" --build-temp "$srcdir/native"
+}
+
+package() {
+    cd "$startdir/../.."
+    local app="$pkgdir/usr/lib/$pkgname"
+    install -Dm644 -t "$app" run.py
+    install -Dm644 -t "$app/$pkgname" "$pkgname"/*.py "$srcdir/$pkgname/_recommender_native.abi3.so"
+    install -Dm644 -t "$app/$pkgname/web" "$pkgname"/web/*
+    install -Dm755 -t "$pkgdir/usr/bin" "packaging/linux/$pkgname"
+    install -Dm644 -t "$pkgdir/usr/share/applications" "packaging/linux/$pkgname.desktop"
+    install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md
+}

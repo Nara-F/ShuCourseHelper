@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 
 PACKAGING = Path(__file__).resolve().parent
+LINUX = PACKAGING.parent / "linux"
 PROJECT = PACKAGING.parents[1]
 PACKAGE = "shucoursehelper"
 
@@ -29,7 +30,7 @@ def main() -> None:
         shutil.copytree(
             PROJECT / PACKAGE,
             app_dir / PACKAGE,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.so", "*.cpp"),
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.so", "*.pyd", "*.cpp"),
         )
         shutil.copyfile(PROJECT / "run.py", app_dir / "run.py")
         subprocess.run(
@@ -59,11 +60,11 @@ def main() -> None:
 
         launcher = stage / "usr/bin" / PACKAGE
         launcher.parent.mkdir(parents=True)
-        shutil.copyfile(PACKAGING / PACKAGE, launcher)
+        shutil.copyfile(LINUX / PACKAGE, launcher)
         applications = stage / "usr/share/applications"
         applications.mkdir(parents=True)
         desktop_name = f"{PACKAGE}.desktop"
-        shutil.copyfile(PACKAGING / desktop_name, applications / desktop_name)
+        shutil.copyfile(LINUX / desktop_name, applications / desktop_name)
         docs = stage / "usr/share/doc" / PACKAGE
         docs.mkdir(parents=True)
         shutil.copyfile(PROJECT / "README.md", docs / "README.md")
@@ -72,7 +73,7 @@ def main() -> None:
         for name in ("pywebview", "bottle"):
             license_path = next(vendor.glob(f"{name}-*.dist-info/licenses/LICENSE"))
             notices.append(f"{name}\n\n{license_path.read_text(encoding='utf-8').strip()}")
-        proxy_license = (PACKAGING / "proxy-tools-LICENSE.txt").read_text(encoding="utf-8").strip()
+        proxy_license = (PACKAGING.parent / "proxy-tools-LICENSE.txt").read_text(encoding="utf-8").strip()
         notices.append(f"proxy_tools\n\n{proxy_license}")
         (docs / "copyright").write_text("\n\n".join(notices) + "\n", encoding="utf-8")
 
@@ -87,7 +88,7 @@ def main() -> None:
             f"Architecture: {architecture}\n"
             "Maintainer: ShuCourseHelper <packaging@shucoursehelper.invalid>\n"
             f"Installed-Size: {(installed_bytes + 1023) // 1024}\n"
-            "Depends: python3 (>= 3.10), python3-gi, python3-typing-extensions, "
+            "Depends: python3 (>= 3.10), python3-gi, python3-typing-extensions (>= 4.1), "
             "gir1.2-gtk-3.0, gir1.2-webkit2-4.1 (>= 2.40), ca-certificates, libstdc++6\n"
             "Recommends: fonts-noto-cjk\n"
             "Description: Shanghai University course planning assistant\n"

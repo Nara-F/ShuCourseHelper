@@ -1,3 +1,3 @@
 """ShuCourseHelper — SHU 本研一体化选课轻量桌面助手."""
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"

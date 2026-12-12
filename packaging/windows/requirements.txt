@@ -1,0 +1,4 @@
+pywebview==6.2.1
+pythonnet>=3,<4
+pyinstaller>=6.11,<7
+setuptools>=68

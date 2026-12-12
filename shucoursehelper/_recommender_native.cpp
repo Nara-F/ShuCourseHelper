@@ -1,4 +1,3 @@
-#define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
 #include <algorithm>
@@ -140,18 +139,20 @@ PyObject* to_python(const std::vector<Selection>& selections) {
 
 PyObject* search(PyObject*, PyObject* args) {
     PyObject* group_list = nullptr;
-    const char* packed_conflicts = nullptr;
-    const char* must = nullptr;
-    Py_ssize_t conflict_size = 0;
-    Py_ssize_t class_count = 0;
+    PyObject* packed_conflicts = nullptr;
+    PyObject* must_flags = nullptr;
     Py_ssize_t max_results = 0;
     Py_ssize_t max_nodes = 0;
-    if (!PyArg_ParseTuple(args, "O!y#y#nn:search", &PyList_Type, &group_list,
-                          &packed_conflicts, &conflict_size, &must, &class_count,
+    // The y# parser in an abi3 build made with 3.13+ fails on CPython 3.10-3.12.
+    if (!PyArg_ParseTuple(args, "O!SSnn:search", &PyList_Type, &group_list,
+                          &packed_conflicts, &must_flags,
                           &max_results, &max_nodes)) {
         return nullptr;
     }
 
+    const Py_ssize_t conflict_size = PyBytes_Size(packed_conflicts);
+    const Py_ssize_t class_count = PyBytes_Size(must_flags);
+    const char* must = PyBytes_AsString(must_flags);
     const auto n = static_cast<Index>(class_count);
     const Index bytes_per_row = (n + 7) / 8;
     if (max_results < 0 || max_nodes < 0 ||
@@ -193,7 +194,7 @@ PyObject* search(PyObject*, PyObject* args) {
         }
 
         std::vector<Mask> conflicts(n, Mask((n + word_bits - 1) / word_bits));
-        const auto* bytes = reinterpret_cast<const unsigned char*>(packed_conflicts);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(PyBytes_AsString(packed_conflicts));
         for (Index i = 0; i < n; ++i) {
             for (Index byte = 0; byte < bytes_per_row; ++byte) {
                 conflicts[i][byte / 8] |= Word{bytes[i * bytes_per_row + byte]} << (8 * (byte % 8));

@@ -1,0 +1,105 @@
+name: Desktop
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install GTK and build the extension
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-venv python3-dev python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 xvfb xauth
+          /usr/bin/python3 -m venv --system-site-packages .venv
+          .venv/bin/python -m pip install setuptools wheel -e '.[dev]'
+          .venv/bin/python -c "from shucoursehelper._recommender_native import search"
+      - name: Test the application and offline WebKitGTK portal
+        run: SHU_DESKTOP_TEST=1 xvfb-run -a .venv/bin/python -m pytest -q
+      - name: Build and install the Debian package
+        run: |
+          .venv/bin/python packaging/deb/build.py
+          sudo apt-get install -y ./dist/*.deb
+          /usr/bin/shucoursehelper --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/*.deb
+
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 15
+    steps:
+      - name: Install build and runtime dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git python-setuptools python-pytest nodejs python-pywebview python-gobject gtk3 webkit2gtk-4.1
+          useradd -m builder
+      - uses: actions/checkout@v4
+      - name: Build and install the Arch package
+        run: |
+          chown -R builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- makepkg -D packaging/arch
+          pacman -U --noconfirm packaging/arch/shucoursehelper-[0-9]*.pkg.tar.zst
+          shucoursehelper --help
+      - name: Test with the packaged extension
+        run: |
+          cp /usr/lib/shucoursehelper/shucoursehelper/_recommender_native.abi3.so shucoursehelper/
+          python -c "from shucoursehelper._recommender_native import search"
+          python -m pytest -q
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: packaging/arch/shucoursehelper-[0-9]*.pkg.tar.zst
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies and build with MSVC
+        run: |
+          python -m pip install -r packaging/windows/requirements.txt pytest
+          python setup.py build_ext --inplace
+          python -c "from shucoursehelper._recommender_native import search"
+      - name: Test the application and offline WebView2 portal
+        env:
+          SHU_DESKTOP_TEST: '1'
+        run: python -m pytest -q
+      - name: Build the Windows bundle
+        run: python packaging/windows/build.py
+      - name: Check the extracted application starts
+        shell: pwsh
+        run: |
+          Expand-Archive -Path dist/*.zip -DestinationPath "$env:RUNNER_TEMP/desktop"
+          $exe = "$env:RUNNER_TEMP/desktop/ShuCourseHelper/ShuCourseHelper.exe"
+          $app = Start-Process -FilePath $exe -ArgumentList '--db', 'smoke.sqlite3' -PassThru
+          for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 1
+            $app.Refresh()
+            if ($app.HasExited) { throw 'Application exited before displaying a window' }
+            if ($app.MainWindowTitle -like 'ShuCourseHelper · *') { break }
+          }
+          if ($app.MainWindowTitle -notlike 'ShuCourseHelper · *') { throw 'Main window did not open' }
+          if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(15000)) { throw 'Application failed to close' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/*.zip

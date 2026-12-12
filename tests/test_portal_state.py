@@ -32,3 +32,20 @@ def test_restorable_portal_url_discards_an_invalid_or_ambiguous_course_menu(quer
 ])
 def test_restorable_portal_url_rejects_non_portal_pages(visited):
     assert restorable_portal_url(PORTAL_URL, visited) is None
+
+
+def test_profile_persists_only_safe_entry_and_survives_corruption(tmp_path):
+    from shucoursehelper.portal import PortalPane
+
+    def open_pane():
+        return PortalPane(PORTAL_URL, tmp_path, lambda callback: callback())
+
+    pane = open_pane()
+    assert pane._entry_url == PORTAL_URL
+    pane._save_entry_url(f"{COURSE_URL}?ticket=secret&gnmkdm=N253512")
+    pane._save_entry_url("https://other.example/")
+    assert open_pane()._entry_url == f"{COURSE_URL}?gnmkdm=N253512"
+    entry = tmp_path / "last-page"
+    assert entry.read_text(encoding="utf-8") == f"{COURSE_URL}?gnmkdm=N253512"
+    entry.write_bytes(b"\xff")
+    assert open_pane()._entry_url == PORTAL_URL

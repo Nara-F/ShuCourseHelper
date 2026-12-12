@@ -305,7 +305,7 @@ def test_webview_grab_wave_chains_dependent_enroll_and_classifies_404_and_html(n
                 [node, "-e", wave_harness],
                 input=json.dumps({"script": script, "responses": self.responses}),
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
                 check=True,
                 timeout=min(timeout_sec, 5),
             )
@@ -574,7 +574,7 @@ def test_fetch_selected_courses_rejects_http200_error_object_instead_of_empty_li
                 [node, "-e", harness],
                 input=json.dumps({"script": script, "body": self.body}),
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
                 check=True,
                 timeout=min(timeout_sec, 5),
             )
@@ -902,7 +902,7 @@ def test_webview_priority_queue_retry_after_and_straggler_cutoff(node: str):
                 [node, "-e", priority_harness],
                 input=json.dumps({"script": script, "specs": self.specs}),
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
                 check=True,
                 timeout=min(timeout_sec, 6),
             )

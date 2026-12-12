@@ -2,12 +2,14 @@
 
 上海大学（SHU）「本研一体化选课」轻量化桌面 GUI 助手，基于 **Python + pywebview** 构建，使用 **C++ 排课搜索引擎**，通过内嵌 WebView 手动登录并同源调用教务接口。
 
+[下载最新版本](https://github.com/Nara-F/ShuCourseHelper/releases/latest) · [安装与运行](#安装与运行) · [从源码运行](#从源码运行)
+
 ## 核心功能
 
 1. **内嵌 WebView 手动登录（免逆向 SSO / 免搬运 HttpOnly Cookie）**
    - 在主窗口点击「进入教务」打开 `https://jwxt.shu.edu.cn`。完成登录后可点击「返回课表」，再次进入教务时会保留原页面和登录会话。
    - 教务工具栏的「后退」和「前进」按浏览历史切换页面，「教务首页」可直接打开教务入口。
-   - WebKit 将教务网站数据和站点允许长期保留的 Cookie 保存到课表数据库旁的 `<数据库文件名>.portal` 目录。重启后再次进入教务会打开上次保存的教务首页或选课入口。会话到期或站点仅签发临时 Cookie 时，按教务页提示登录。
+   - 内嵌浏览器将教务网站数据和站点允许长期保留的 Cookie 保存到课表数据库旁的 `<数据库文件名>.portal` 目录。重启后再次进入教务会打开上次保存的教务首页或选课入口。会话到期或站点仅签发临时 Cookie 时，按教务页提示登录。
 2. **课表预览与重叠表现处理**
    - 呈现星期一 ~ 星期日 × 第 1 ~ 13 节课表，展示课程名、班号、教师、周次、想要程度、实时人数与选上概率 `p`。
    - **重叠可视化**：同一天节次相交的教学班合为一张叠卡，点击可比较各班的教师、节次、周次和选上概率，并进入教学班详情。同周同节次标为「重叠」，节次相同但周次错开时标为「错周」。同课程号的候选班另有「同课号」标记。
@@ -37,45 +39,100 @@
      - 到点后在 WebView 内单波并发执行退课与无冲突新课抢入，并在对应退课成功的瞬间零延迟接力选入冲突新课。
      - 针对长时间 404、502/503/504、HTML 拥堵页、429 限流与超时：连续拥堵时自动切入**单探针轻负载抗压模式**（有界随机退避，避免长期 404 触发限流），恢复瞬间立即全速并发补齐；支持超时后实时课表状态自愈校对，以及新课已满失败时自动尝试回滚对应已退原课。
 
-## 运行方式
+## 安装与运行
 
-### 安装 `.deb`
+| 平台 | 界面和教务视图 | 分发格式 |
+| --- | --- | --- |
+| Debian 12+、Ubuntu 24.04+ 等 APT 系发行版 | GTK 3 + WebKitGTK 2.40+（4.1 接口） | `.deb` |
+| Arch Linux 及兼容发行版 | GTK 3 + WebKitGTK 2.40+（4.1 接口） | `.pkg.tar.zst` |
+| Windows 10 / 11 x64 | WinForms + Microsoft Edge WebView2 | 解压运行的 ZIP |
 
-在 Ubuntu 24.04 上可通过 APT 安装对应架构的安装包，随后从应用菜单打开「上大选课助手」。以下以 amd64 为例。
+### Debian / Ubuntu
+
+已有安装包时，在安装包所在目录运行下列命令，文件名按实际版本和架构替换。
 
 ```bash
-sudo apt install ./dist/shucoursehelper_1.1.0-1_amd64.deb
+sudo apt install ./shucoursehelper_1.3.0-1_amd64.deb
 ```
 
-安装版将课表和教务资料保存到 `${XDG_DATA_HOME:-$HOME/.local/share}/shucoursehelper/`。用 `shucoursehelper --db /完整路径/shucoursehelper.sqlite3` 可以继续使用已有的数据库和同目录下的教务资料。
+### Arch Linux
 
-构建需要 Python 3.11 或更新版本、对应的 Python 开发头文件、支持 C++17 的编译器、`pip`、`setuptools` 和 `dpkg-deb`。在源码目录运行下方命令，产物写入 `dist/`。
+已有安装包时运行 `sudo pacman -U ./shucoursehelper-1.3.0-1-x86_64.pkg.tar.zst`。也可以在源码仓库根目录直接构建并安装。请用普通用户运行 `makepkg`，它会调用 pacman 安装依赖。
 
 ```bash
-.venv/bin/python packaging/deb/build.py
+sudo pacman -S --needed base-devel
+(cd packaging/arch && makepkg -si)
 ```
 
-### Linux（GTK3 + WebKitGTK 2.40 或更新版本）
+PKGBUILD 使用当前仓库的源码和 [Arch Extra 中的 python-pywebview](https://archlinux.org/packages/extra/any/python-pywebview/)，需要保留仓库目录结构。两种 Linux 安装包均提供应用菜单「上大选课助手」和 `shucoursehelper` 命令。
+
+### Windows
+
+需要 .NET Framework 4.8 和 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/)。解压整个 `ShuCourseHelper-1.3.0-windows-x64.zip`，保留 `_internal` 目录，双击 `ShuCourseHelper.exe` 启动。使用 ZIP 版无需安装 Python。
+
+### 数据位置
+
+- Linux 默认使用 `${XDG_DATA_HOME:-$HOME/.local/share}/shucoursehelper/shucoursehelper.sqlite3`。
+- Windows 默认使用 `%LOCALAPPDATA%\ShuCourseHelper\shucoursehelper.sqlite3`。
+- 已有源码目录中的 `data/shucoursehelper.sqlite3` 会在从该目录运行源码时继续使用。可用 `--db` 指定其他数据库，例如 `shucoursehelper --db "/home/me/课表.sqlite3"` 或 `.\ShuCourseHelper.exe --db "D:\课表.sqlite3"`。
+- `<数据库文件名>.portal` 随数据库保存在同一目录，包含浏览器会话资料，请勿共享。跨系统迁移时先关闭应用，复制 SQLite 文件，在新系统重新登录教务。
+
+## 从源码运行
+
+需要 Python 3.10+，建议 Windows 使用 64 位 Python 3.12。以下命令均从仓库根目录运行。
+
+### Linux
+
+先按发行版安装系统依赖。
 
 ```bash
-# 确认系统已安装 GTK3 与 WebKit2GTK（Ubuntu/Debian 通常自带或安装 python3-gi gir1.2-webkit2-4.1）
-/usr/bin/python3.12 -m venv --system-site-packages .venv
-.venv/bin/pip install -r requirements.txt
+# Debian / Ubuntu
+sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 ca-certificates
 
-# 构建 C++ 排课引擎，需要 g++ 和对应的 Python 开发头文件
-.venv/bin/pip install -e .
+# Arch
+sudo pacman -S --needed python python-pip python-gobject gtk3 webkit2gtk-4.1 ca-certificates
+```
 
-# 启动桌面 GUI
+使用系统 Python 创建虚拟环境，确保能导入系统提供的 `gi`。如果升级系统 Python 后出现 `_gi` 导入错误，请用当前 `/usr/bin/python3` 在新目录重建虚拟环境。
+
+```bash
+/usr/bin/python3 -m venv --system-site-packages .venv
+.venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python run.py
 ```
 
-直接从源码运行时，如果 C++ 扩展不可用，应用会使用 Python 排课实现。
+### Windows（PowerShell）
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe run.py
+```
+
+两端都支持 `python -m shucoursehelper`、`--db` 和 `--debug`。以上步骤可直接使用 Python 排课。要启用 C++17 排课引擎，在虚拟环境内运行 `python -m pip install -e .`。Debian / Ubuntu 需要 `g++ python3-dev`，Arch 需要 `base-devel`，Windows 需要 Visual Studio Build Tools 的「使用 C++ 的桌面开发」组件。未能加载扩展时会自动使用 Python 实现。
+
+### 构建分发包
+
+Debian / Ubuntu 构建需要 Python 3.11+，使用前面创建的虚拟环境。输出在 `dist/`。
+
+```bash
+sudo apt install g++ python3-dev dpkg
+.venv/bin/python -m pip install setuptools wheel
+.venv/bin/python packaging/deb/build.py
+```
+
+Arch 构建可在 `packaging/arch/` 目录执行 `makepkg -s`，默认输出到该目录。Windows 在 x64 Python 3.12 环境构建，输出在 `dist\`。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r packaging/windows/requirements.txt
+.\.venv\Scripts\python.exe packaging\windows\build.py
+```
 
 ### 运行测试
 
-```bash
-.venv/bin/pytest -v
-```
+激活虚拟环境后运行 `python -m pip install -e ".[dev]"` 和 `python -m pytest -q`。JavaScript 测试使用 Node.js，缺少时自动跳过。
+
+桌面测试会打开真实窗口和本地模拟教务页，验证视图切换、脚本调用和会话隔离，无需登录教务。Linux 可运行 `SHU_DESKTOP_TEST=1 python -m pytest tests/test_desktop.py`，无显示器时可在 `python` 前加 `xvfb-run -a`。Windows PowerShell 下先运行 `$env:SHU_DESKTOP_TEST = "1"`，再运行 `python -m pytest tests/test_desktop.py`。
 
 ## 项目结构
 
@@ -92,7 +149,10 @@ ShuCourseHelper/
 │   ├── shu_bridge.py               # 教务 WebView 同源桥接（检索/明细/退课/选课）
 │   ├── api.py                      # pywebview 前后端交互 API（含高可用一键应用）
 │   ├── app.py                      # 单窗口 pywebview 桌面启动器
-│   ├── gtk_portal.py               # 同一窗口内的 GTK 教务视图
+│   ├── portal.py                   # 教务入口记忆与界面线程调度
+│   ├── gtk_portal.py               # Linux 的 GTK / WebKitGTK 教务视图
+│   ├── windows_portal.py           # Windows 的 WinForms / WebView2 教务视图
 │   └── web/                        # 前端 GUI（index.html / styles.css / app.js）
+├── packaging/                      # Debian、Arch 与 Windows 打包脚本
 └── tests/                          # 单元测试套件
 ```

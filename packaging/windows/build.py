@@ -35,6 +35,11 @@ def verify_bundle(bundle: Path) -> None:
     ):
         if not (internal / resource).is_file():
             raise FileNotFoundError(f"Windows 打包缺少资源：{resource}")
+    # pythonnet loads Python.Runtime.dll with Assembly.LoadFrom, which .NET refuses when
+    # the bundle path is classified as a remote location (for example after extracting a
+    # downloaded ZIP). The runtime config next to the executable keeps that load working.
+    if not (bundle / f"{NAME}.exe.config").is_file():
+        raise FileNotFoundError(f"Windows 打包缺少资源：{NAME}.exe.config")
 
 
 def copy_notices(bundle: Path) -> None:
@@ -81,6 +86,7 @@ def main() -> None:
             check=True,
         )
         bundle = output / NAME
+        shutil.copy(PROJECT / "packaging/windows/ShuCourseHelper.exe.config", bundle)
         verify_bundle(bundle)
         copy_notices(bundle)
         shutil.copy(PROJECT / "README.md", bundle)

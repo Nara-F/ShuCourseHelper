@@ -31,6 +31,8 @@
    - **一键选取**会实时拉取已选课表生成差异预览，并突出提示需要退选的教务预置课程。确认后串行限速执行，提交前只查询目标课程号以刷新教学班标识。
 5. **二轮选课与高性能高可用定时抢课**
    - 顶部一键切换至**二轮选课模式**：保留课表预览、重叠可视化、多方案 Diff 对比与教务检索，取消概率计算（默认按 100% 处理）。
+   - **主站故障自动切换**。二轮模式下，教务主站发生网络故障、请求超时、HTTP 404、408、5xx 或接口返回明确的维护页时，会尝试在原教务窗口打开 [BYXK 备链](https://byxk.shu.edu.cn/)。沿用学校统一认证，查询在备链重试一次。登录过期、验证码、限流和未到选课时间仍按原保护规则处理。
+   - 切换后，定时任务先核对账号、学期、轮次和已选课表，刷新剩余教学班标识。已生效的操作跳过，无法确认时停止并提示核对。统一认证需要人工介入时，请进入教务并从菜单打开「本研一体化选课」。
    - **先行导入已选课程**：工作台内置「一键导入已选」同步教务中当前全部已选课程（已选课程即便已满也可正常保留并参与排课）。
    - **未满课程筛选**：教务搜索默认开启「隐藏已满课程」，且二轮仅允许勾选导入未满教学班；支持按课程号快速「刷新余量」。
    - **推荐方案排序**：仅保留按可选课程数从高到低排列（同门数时按想要程度与学分次序区分）。
@@ -47,17 +49,23 @@
 | Arch Linux 及兼容发行版 | GTK 3 + WebKitGTK 2.40+（4.1 接口） | `.pkg.tar.zst` |
 | Windows 10 / 11 x64 | WinForms + Microsoft Edge WebView2 | 解压运行的 ZIP |
 
+### 检查更新和自动更新
+
+点击左上角应用名旁的版本号，可检查 GitHub 正式版并选择「下载并在退出后安装」。安装版启动时会在后台检查更新，开启「自动下载新版本并在退出后安装」后可自动升级。源码运行仅提供版本检查和发布页入口。
+
+安装前会校验发布包大小和 SHA-256。正常退出后才会安装，仍有选退课任务时跳过本次安装。Linux 通过 `pkexec` 请求系统授权并由 APT 或 pacman 安装，需要可用的 Polkit 认证代理。Windows 便携版需要解压目录可写。下次启动时使用新版本。
+
 ### Debian / Ubuntu
 
 已有安装包时，在安装包所在目录运行下列命令，文件名按实际版本和架构替换。
 
 ```bash
-sudo apt install ./shucoursehelper_1.3.1-1_amd64.deb
+sudo apt install ./shucoursehelper_1.4.0-1_amd64.deb
 ```
 
 ### Arch Linux
 
-已有安装包时运行 `sudo pacman -U ./shucoursehelper-1.3.1-1-x86_64.pkg.tar.zst`。也可以在源码仓库根目录直接构建并安装。请用普通用户运行 `makepkg`，它会调用 pacman 安装依赖。
+已有安装包时运行 `sudo pacman -U ./shucoursehelper-1.4.0-1-x86_64.pkg.tar.zst`。也可以在源码仓库根目录直接构建并安装。请用普通用户运行 `makepkg`，它会调用 pacman 安装依赖。
 
 ```bash
 sudo pacman -S --needed base-devel
@@ -68,7 +76,7 @@ PKGBUILD 使用当前仓库的源码和 [Arch Extra 中的 python-pywebview](htt
 
 ### Windows
 
-需要 .NET Framework 4.8 和 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/)。解压整个 `ShuCourseHelper-1.3.1-windows-x64.zip`，保留 `_internal` 目录，双击 `ShuCourseHelper.exe` 启动。使用 ZIP 版无需安装 Python。
+需要 .NET Framework 4.8 和 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/)。解压整个 `ShuCourseHelper-1.4.0-windows-x64.zip`，保留 `_internal` 目录，双击 `ShuCourseHelper.exe` 启动。使用 ZIP 版无需安装 Python。
 
 ### 数据位置
 

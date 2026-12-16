@@ -13,6 +13,7 @@ gi.require_version("WebKit2", "4.1")
 from gi.repository import Gio, GLib, Gtk, WebKit2
 
 from .portal import PortalPane
+from .portal_failover import BACKUP_LOGIN
 from .shu_bridge import JS_PATCH_NAVIGATION
 
 
@@ -112,6 +113,9 @@ class GtkPortalPane(PortalPane):
     def reload(self) -> None:
         self._on_ui(self._view.reload)
 
+    def open_backup(self) -> None:
+        self._on_ui(lambda: self._view.load_uri(BACKUP_LOGIN))
+
     def _go_home(self, _button: Gtk.Button) -> None:
         if self._view.get_uri() != self._portal_url or self._load_failed:
             self._view.load_uri(self._portal_url)
@@ -177,11 +181,23 @@ class GtkPortalPane(PortalPane):
             self._load_failed = False
             self._load_status.set_text("正在加载教务…")
         elif event == WebKit2.LoadEvent.FINISHED and not self._load_failed:
+            resource = self._view.get_main_resource()
+            response = resource.get_response() if resource else None
+            if response and self._handle_page_failure(response.get_uri(), response.get_status_code()):
+                return
             self._load_status.set_text("")
             self._save_entry_url(self._view.get_uri() or "")
 
-    def _on_load_failed(self, _view: WebKit2.WebView, _event: WebKit2.LoadEvent, _uri: str, _error: GLib.Error) -> bool:
+    def _on_load_failed(self, _view: WebKit2.WebView, _event: WebKit2.LoadEvent, uri: str, error: GLib.Error) -> bool:
         self._load_failed = True
+        network_error = error.matches(WebKit2.network_error_quark(), WebKit2.NetworkError.TRANSPORT) or any(
+            error.matches(Gio.io_error_quark(), code) for code in (
+                Gio.IOErrorEnum.TIMED_OUT, Gio.IOErrorEnum.HOST_NOT_FOUND, Gio.IOErrorEnum.HOST_UNREACHABLE,
+                Gio.IOErrorEnum.NETWORK_UNREACHABLE, Gio.IOErrorEnum.CONNECTION_REFUSED, Gio.IOErrorEnum.BROKEN_PIPE,
+            )
+        )
+        if self._handle_page_failure(uri, 0, network_error=network_error):
+            return True
         self._load_status.set_text("教务加载失败，可重新加载")
         return False
 

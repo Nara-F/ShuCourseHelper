@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import get_ident
 from typing import TypeVar
 
+from .portal_failover import primary_entry
 from .shu_bridge import restorable_portal_url
 
 _T = TypeVar("_T")
@@ -27,6 +28,18 @@ class PortalPane:
         self._portal_url = portal_url
         self._last_page_file = profile / "last-page"
         self._entry_url = self._restore_entry_url()
+        self.backup_enabled: Callable[[], bool] = lambda: False
+
+    def open_backup(self) -> None:
+        raise NotImplementedError
+
+    def _handle_page_failure(self, url: str, status: int, *, network_error: bool = False) -> bool:
+        # Only the main document belongs here. The bridge handles its own APIs.
+        unavailable = status in (404, 408) or 500 <= status < 600 or (not status and network_error)
+        if unavailable and primary_entry(url) and self.backup_enabled():
+            self.open_backup()
+            return True
+        return False
 
     def _restore_entry_url(self) -> str:
         try:

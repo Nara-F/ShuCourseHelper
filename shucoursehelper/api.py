@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .models import Breakdown, CourseClass, DesireLevel, ProbabilityTier
+from .portal_failover import PortalSwitchError, Round2Failover
 from .probability import compute_course_probability
 from .recommender import (
     ArrangementStrategy,
@@ -225,7 +226,7 @@ class HelperAPI:
         self.storage = storage
         self.portal = portal
         self.portal_error = "教务页尚未就绪"
-        self.bridge = ShuPortalBridge(portal) if portal is not None else None
+        self.bridge = None
         self._busy_lock = threading.Lock()
         self._live_breakdown_lock = threading.Lock()
         self._apply_preview: tuple[str, dict[str, list[tuple[str, str, bool]]]] | None = None
@@ -235,21 +236,30 @@ class HelperAPI:
             resolve_targets=lambda ids: self._get_apply_target_courses(ids, round_mode="round2"),
             on_complete=self._sync_enrolled_after_grab,
         )
+        if portal is not None:
+            self.attach_portal(portal)
 
     def _current_mode(self) -> str:
         mode = self.storage.get_setting("selection_mode", "round1")
         return "round2" if mode == "round2" else "round1"
 
     def attach_portal(self, portal: Any) -> None:
+        def enabled() -> bool:
+            return self._current_mode() == "round2" or self._grab_engine.is_active()
+
         with self._busy_lock:
             self.portal = portal
-            self.bridge = ShuPortalBridge(portal)
+            portal.backup_enabled = enabled
+            self.bridge = ShuPortalBridge(portal, failover=Round2Failover(portal, enabled))
             self._apply_preview = None
             self._round2_grab_preview = None
 
     @property
     def _portal_visible(self) -> bool:
         return self.portal is not None and self.portal.visible
+
+    def selection_active(self) -> bool:
+        return self._grab_engine.is_active() or self._busy_lock.locked()
 
     # -------------------------
     # Mode & Settings
@@ -1125,6 +1135,8 @@ class HelperAPI:
                         xkkz_id = fresh.get("xkkz_id") or xkkz_id
                         cxbj = fresh.get("cxbj") or cxbj
                         xxkbj = fresh.get("xxkbj") or xxkbj
+                except PortalSwitchError:
+                    raise
                 except Exception:
                     pass
 
@@ -1201,6 +1213,8 @@ class HelperAPI:
                 last = res if isinstance(res, dict) else {"ok": False, "msg": str(res)}
                 if last.get("ok") or not last.get("transient"):
                     return last
+            except PortalSwitchError:
+                raise
             except Exception as exc:
                 last = {"ok": False, "transient": True, "msg": str(exc)}
             if attempt < retries:

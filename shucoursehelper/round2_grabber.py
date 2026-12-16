@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .models import CourseClass
+from .portal_failover import PortalSwitchError
 from .schedule_parser import parse_schedule, slots_conflict
 
 _CONGESTION_BACKOFFS_S = (0.45, 0.80, 1.25, 1.80, 2.50)
@@ -52,6 +53,7 @@ def _call_with_optional_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any
 @dataclass
 class _GrabTask:
     task_id: str
+    backup_generation: int = 0
     cancel_event: threading.Event = field(default_factory=threading.Event)
     finished_event: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
@@ -616,6 +618,8 @@ class Round2GrabEngine:
                             msg=f"教务连接正常（RTT {res.get('rtt_ms', 0)}ms）",
                             elapsed_ms=int(res.get("rtt_ms") or 0),
                         )
+        except PortalSwitchError:
+            raise
         except Exception:
             pass
 
@@ -677,6 +681,8 @@ class Round2GrabEngine:
                         ok=True,
                         msg=f"待退 {len(plan['to_drop'])} 门 · 待选 {len(plan['to_enroll'])} 门 · 保留 {len(plan['keep'])} 门",
                     )
+            except PortalSwitchError:
+                raise
             except Exception as exc:
                 with self._lock:
                     if not self._owns_state_locked(task) or task.cancel_event.is_set():
@@ -771,6 +777,8 @@ class Round2GrabEngine:
                             if fresh.get("xxkbj"):
                                 e["xxkbj"] = str(fresh["xxkbj"])
                             resolved_count += 1
+            except PortalSwitchError:
+                raise
             except Exception:
                 continue
 
@@ -785,6 +793,72 @@ class Round2GrabEngine:
                         ok=True,
                         msg=f"已预刷新 {resolved_count} 个教学班的实时选课标识，等待整点零延迟触发",
                     )
+
+    def _sync_backup(self, task: _GrabTask, bridge: Any, deadline: float) -> None:
+        """Reconcile the existing plan. A switch must never add another drop."""
+        generation = getattr(bridge, "backup_generation", 0)
+        if not isinstance(generation, int) or generation == task.backup_generation:
+            return
+
+        def budget() -> dict[str, float]:
+            remaining = deadline - time.monotonic()
+            if remaining < 1 or not self._can_submit(task):
+                raise PortalSwitchError("备链核对已取消或超时，请核对课表")
+            return {"timeout_sec": min(5, remaining), "request_timeout_sec": min(4, remaining - 0.2)}
+
+        selected = bridge.fetch_selected_courses(_strict_ids=True, **budget())
+        live = {row["jxb_id"]: row for row in selected}
+        if len(live) != len(selected) or not all(live) or any(not row.get("kch_id") for row in selected):
+            raise PortalSwitchError("备链已选课表异常，请核对课表")
+        with self._lock:
+            drops = [dict(d) for d in self._state["drops"]]
+            enrolls = [dict(e) for e in self._state["enrolls"]]
+            kept = (self._state["plan"] or {}).get("keep", [])
+        if any(row["jxb_id"] not in live for row in kept) or any(
+            row["jxb_id"] in live and live[row["jxb_id"]]["kch_id"] != row["kch_id"]
+            for row in drops + enrolls + kept
+        ):
+            raise PortalSwitchError("备链课表与已确认方案不符，请核对课表")
+        # Confirm every success already reported by JWXT before proceeding.
+        if (any(d["jxb_id"] in live for d in drops if d["status"] == "done")
+                or any(e["jxb_id"] not in live for e in enrolls if e["status"] == "done")):
+            raise PortalSwitchError("主站与备链的选退课结果不一致，已停止，请核对课表")
+
+        fresh = {}
+        for item in enrolls:
+            key, code = item["jxb_id"], item["kch_id"]
+            if item["status"] != "pending" or key in live:
+                continue
+            if code not in fresh:
+                rows = bridge.search_courses(code, max_courses=1, exact_course=code, _strict_ids=True, **budget())
+                fresh[code] = {row["jxb_id"]: row for row in rows["classes"]}
+                if rows.get("warning") or len(fresh[code]) != len(rows["classes"]):
+                    raise PortalSwitchError("备链教学班查询结果不完整，已停止")
+
+        with self._lock:
+            if not self._owns_state_locked(task) or task.cancel_event.is_set():
+                return
+            for kind in ("drops", "enrolls"):
+                for item in self._state[kind]:
+                    if item["status"] != "pending":
+                        continue
+                    key, code = item["jxb_id"], item["kch_id"]
+                    if (kind == "enrolls" and key in live) or (kind == "drops" and key not in live):
+                        item.update(status="done", had_timeout=False, last_msg="已通过备链课表确认生效")
+                        continue
+                    row = live.get(key) if kind == "drops" else fresh[code].get(key)
+                    if not row or row.get("kch_id") != code or not row.get("do_jxb_id"):
+                        raise PortalSwitchError("备链无法确认教学班标识，已停止，请核对课表")
+                    item["do_jxb_id"] = row["do_jxb_id"]
+                    if kind == "enrolls":
+                        item["fresh_xkkz_id"] = row["xkkz_id"]
+                        for field in ("xkkz_id", "kklxdm", "cxbj", "xxkbj"):
+                            item[field] = row[field]
+            task.backup_generation = generation
+            self._append_event_locked(
+                phase="reconcile", level="info", name="备链核对", kch_id="", ok=True,
+                msg="主站不可用，已切换备链并核对课表及教学班标识",
+            )
 
     def _execute_wave_loop(
         self,
@@ -802,6 +876,7 @@ class Round2GrabEngine:
         consecutive_auth_waves = 0
 
         while self._can_submit(task):
+            self._sync_backup(task, bridge, deadline_mono)
             remaining_ms = int((deadline_mono - time.monotonic()) * 1000)
             if remaining_ms < 250:
                 break
@@ -890,7 +965,10 @@ class Round2GrabEngine:
                     stagger_ms=wave_stagger,
                     max_concurrency=wave_concurrency,
                     wave_budget_ms=remaining_ms,
+                    expected_generation=task.backup_generation,
                 )
+            except PortalSwitchError:
+                raise
             except Exception as exc:
                 with self._lock:
                     if not self._owns_state_locked(task):
@@ -1374,6 +1452,8 @@ class Round2GrabEngine:
                                 e["xkkz_id"] = str(fresh["xkkz_id"])
                             if fresh.get("kklxdm"):
                                 e["kklxdm"] = str(fresh["kklxdm"])
+            except PortalSwitchError:
+                raise
             except Exception:
                 continue
 
@@ -1395,6 +1475,8 @@ class Round2GrabEngine:
             )
             if not isinstance(live_selected, list):
                 return
+        except PortalSwitchError:
+            raise
         except Exception:
             return
 
@@ -1480,6 +1562,26 @@ class Round2GrabEngine:
         # Cap rollback budget tightly so rollback never hangs long after the retry window
         rem_ms = max(2500, min(5000, int((deadline_mono - time.monotonic()) * 1000) or 4000))
         try:
+            if task.backup_generation:
+                # A successful main-site drop may predate the switch. Never
+                # submit its original token to BYXK during a rollback.
+                rollback_deadline = time.monotonic() + rem_ms / 1000
+                for item in rollback_payloads:
+                    remaining = rollback_deadline - time.monotonic()
+                    if remaining < 1.5 or not self._can_submit(task):
+                        raise PortalSwitchError("备链回选核验超时或已取消")
+                    code = item["kch_id"]
+                    result = bridge.search_courses(
+                        code, max_courses=1, exact_course=code, _strict_ids=True,
+                        timeout_sec=remaining, request_timeout_sec=remaining - 0.3,
+                    )
+                    rows = [row for row in result["classes"] if row["jxb_id"] == item["jxb_id"]]
+                    if len(rows) != 1 or not rows[0].get("do_jxb_id"):
+                        raise PortalSwitchError("无法确认备链回选标识，请核对课表")
+                    item.update(rows[0])
+                rem_ms = int((rollback_deadline - time.monotonic()) * 1000)
+                if rem_ms < 500 or not self._can_submit(task):
+                    raise PortalSwitchError("备链回选核验超时或已取消")
             res = _call_with_optional_kwargs(
                 bridge.execute_round2_grab_wave,
                 drops=[],
@@ -1488,6 +1590,7 @@ class Round2GrabEngine:
                 stagger_ms=120,
                 max_concurrency=2,
                 wave_budget_ms=rem_ms,
+                expected_generation=task.backup_generation,
             )
             for item in res.get("enroll_results") or []:
                 jxb_id = str(item.get("jxb_id") or "")

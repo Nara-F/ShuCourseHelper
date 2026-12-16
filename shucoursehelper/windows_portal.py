@@ -14,6 +14,7 @@ from System import Action, String
 from System.Threading.Tasks import Task, TaskScheduler
 
 from .portal import PortalPane
+from .portal_failover import BACKUP_LOGIN
 from .shu_bridge import JS_PATCH_NAVIGATION
 
 
@@ -94,6 +95,9 @@ class WindowsPortalPane(PortalPane):
         if self._started:
             self._on_ui(self._view.Reload)
 
+    def open_backup(self) -> None:
+        self._on_ui(lambda: self._view.CoreWebView2.Navigate(BACKUP_LOGIN))
+
     def _on_initialized(self, sender, args) -> None:
         if not args.IsSuccess:
             self._initializing = False
@@ -133,10 +137,20 @@ class WindowsPortalPane(PortalPane):
         self._back.Enabled = core.CanGoBack
         self._forward.Enabled = core.CanGoForward
 
-    def _on_loading(self, _core, _args) -> None:
+    def _on_loading(self, _core, args) -> None:
+        self._loading_url = args.Uri
         self._status.Text = "正在加载教务…"
 
     def _on_loaded(self, core, args) -> None:
+        network_error = str(args.WebErrorStatus) in {
+            "Timeout", "ConnectionAborted", "ConnectionReset", "Disconnected",
+            "CannotConnect", "HostNameNotResolved", "ServerUnreachable",
+        }
+        if self._handle_page_failure(
+            getattr(self, "_loading_url", core.Source), getattr(args, "HttpStatusCode", 0),
+            network_error=network_error,
+        ):
+            return
         self._status.Text = "" if args.IsSuccess else "教务加载失败，可重新加载"
         if args.IsSuccess:
             self._save_entry_url(core.Source)

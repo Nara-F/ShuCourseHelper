@@ -90,7 +90,7 @@ def main() -> None:
             f"Installed-Size: {(installed_bytes + 1023) // 1024}\n"
             "Depends: python3 (>= 3.10), python3-gi, python3-typing-extensions (>= 4.1), "
             "gir1.2-gtk-3.0, gir1.2-webkit2-4.1 (>= 2.40), ca-certificates, libstdc++6\n"
-            "Recommends: fonts-noto-cjk\n"
+            "Recommends: fonts-noto-cjk, pkexec | policykit-1\n"
             "Description: Shanghai University course planning assistant\n"
             " Preview weekly schedules and course conflicts, with an embedded portal\n"
             " for signing in and importing classes. Uses GTK and WebKitGTK.\n",

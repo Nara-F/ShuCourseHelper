@@ -405,7 +405,7 @@
         pill.className = 'status-pill ready';
         const termStr = [st.xkxnmc, st.xkxqmc ? st.xkxqmc + '学期' : '', st.xklcmc].filter(Boolean).join(' ');
         txt.textContent = termStr ? `已就绪 · ${termStr}` : '教务选课页已就绪';
-      } else if (st.connected && st.url && st.url.includes('jwxt.shu.edu.cn')) {
+      } else if (st.connected && /^https?:\/\/(?:jwxt|byxk)\.shu\.edu\.cn(?:\/|$)/i.test(st.url)) {
         pill.className = 'status-pill warn';
         txt.textContent = '请进入教务选课页';
       } else {
@@ -3311,7 +3311,50 @@
     });
   }
 
+  let updateBusy = false;
+  async function checkUpdates(action) {
+    if (updateBusy) return;
+    updateBusy = true;
+    const status = document.getElementById('update-status');
+    const link = document.getElementById('btn-updates');
+    const install = document.getElementById('btn-install-update');
+    const check = document.getElementById('btn-recheck');
+    const auto = document.getElementById('update-auto');
+    install.disabled = check.disabled = auto.disabled = true;
+    status.textContent = action === 'install' ? '正在下载并校验安装包…' : '正在检查更新…';
+    try {
+      const result = await api().check_updates(action);
+      if (result.failed) toast(result.message, 'warn');
+      link.textContent = result.staged ? '待安装' : result.newer ? '有更新' : 'v' + result.current;
+      link.classList.toggle('available', Boolean(result.staged || result.newer));
+      status.textContent = '当前版本 v' + result.current + ' · ' + (result.message || '点击检查更新获取最新版本');
+      auto.checked = result.auto;
+      document.getElementById('update-choice').classList.toggle('hidden', !result.packaged);
+      document.getElementById('update-note').textContent = result.packaged
+        ? '安装前会校验 SHA-256。正常退出后安装，Linux 需要系统授权。'
+        : '源码运行仅提供版本检查，不会改动本地代码。';
+      install.classList.toggle('hidden', !result.installable);
+    } catch (err) {
+      status.textContent = '检查更新失败，请稍后重试';
+    } finally {
+      install.disabled = check.disabled = auto.disabled = false;
+      updateBusy = false;
+    }
+  }
+
   function bindEvents() {
+    document.getElementById('btn-updates').addEventListener('click', () => {
+      openModal('modal-updates');
+      checkUpdates('check');
+    });
+    document.getElementById('btn-recheck').addEventListener('click', () => checkUpdates('check'));
+    document.getElementById('btn-install-update').addEventListener('click', () => checkUpdates('install'));
+    document.getElementById('btn-release-page').addEventListener('click', () => api().open_releases());
+    document.getElementById('update-auto').addEventListener('change', async (event) => {
+      const toggle = event.target;
+      toggle.checked = await api().set_auto_update(toggle.checked);
+      if (toggle.checked) checkUpdates('startup');
+    });
     // Close modals
     document.querySelectorAll('[data-close]').forEach((btn) => {
       btn.addEventListener('click', () => closeModal(btn.dataset.close));
@@ -4002,6 +4045,7 @@
       toast('初始化失败：' + err.message, 'err');
     }
     setInterval(() => refreshPortalStatus(true), 5000);
+    checkUpdates('startup');
   }
 
   if (window.__SHU_TEST_HOOKS__) {

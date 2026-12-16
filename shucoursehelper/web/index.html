@@ -15,7 +15,7 @@
         <div class="brand">
           <span class="brand-logo" aria-hidden="true">SHU</span>
           <div>
-            <div class="brand-title">ShuCourseHelper</div>
+            <div class="brand-title">ShuCourseHelper <button class="version-link" id="btn-updates" title="检查更新" type="button">检查更新</button></div>
             <div class="brand-sub">上海大学 · 本研一体化选课</div>
           </div>
         </div>
@@ -377,6 +377,23 @@
         <button class="btn btn-secondary" data-close="modal-import">关闭</button>
         <button id="btn-confirm-import" class="btn btn-primary">导入所选教学班</button>
       </div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-updates" class="modal" aria-labelledby="updates-title" closedby="any">
+    <div class="modal-header">
+      <h1 id="updates-title">软件更新</h1>
+      <button class="icon-btn" data-close="modal-updates" aria-label="关闭软件更新">×</button>
+    </div>
+    <div class="modal-body">
+      <p id="update-status" role="status">正在检查更新…</p>
+      <label id="update-choice"><input type="checkbox" id="update-auto"> 自动下载新版本并在退出后安装</label>
+      <p class="muted" id="update-note">安装包通过 SHA-256 校验后才会安装。Linux 需要系统授权。</p>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" id="btn-release-page">GitHub 发布页</button>
+      <button class="btn btn-secondary" id="btn-recheck">检查更新</button>
+      <button class="btn btn-primary hidden" id="btn-install-update">下载并在退出后安装</button>
     </div>
   </dialog>
 

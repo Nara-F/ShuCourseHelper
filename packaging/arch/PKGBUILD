@@ -9,7 +9,7 @@ license=('custom')
 depends=('python>=3.10' 'python-pywebview>=6.2.1' 'python-pywebview<7' 'python-gobject'
          'gtk3' 'webkit2gtk-4.1>=2.40' 'sqlite' 'gcc-libs' 'ca-certificates')
 makedepends=('python-setuptools')
-optdepends=('noto-fonts-cjk: Chinese font support')
+optdepends=('noto-fonts-cjk: Chinese font support' 'polkit: authorize desktop updates')
 
 build() {
     cd "$startdir/../.."

@@ -7,6 +7,7 @@ from pathlib import Path
 from .api import HelperAPI
 from .shu_bridge import SHU_PORTAL_URL
 from .storage import CourseStorage
+from .updates import DesktopUpdates
 
 APP_DIR = Path(__file__).resolve().parent
 WEB_INDEX = APP_DIR / "web" / "index.html"
@@ -56,6 +57,7 @@ def launch_app(db_path: Path | None = None, debug: bool = False) -> None:
     database = (db_path or default_database()).expanduser().resolve()
     database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     api = HelperAPI(storage=CourseStorage(database))
+    updates = DesktopUpdates(api.storage)
     portal_profile = database.with_name(f"{database.name}.portal")
     portal_profile.mkdir(mode=0o700, exist_ok=True)
 
@@ -69,6 +71,9 @@ def launch_app(db_path: Path | None = None, debug: bool = False) -> None:
     )
     # Passing the entire API object would make pywebview inspect SQLite and native UI objects.
     main_window.expose(
+        updates.check_updates,
+        updates.set_auto_update,
+        updates.open_releases,
         api.get_app_state,
         api.set_mode,
         api.set_arrangement_strategy,
@@ -122,6 +127,10 @@ def launch_app(db_path: Path | None = None, debug: bool = False) -> None:
     main_window.events.initialized += check_renderer
     main_window.events.before_show += attach_portal
     webview.start(gui=gui, debug=debug)
+    try:
+        updates.install_on_exit(busy=api.selection_active())
+    except Exception:
+        api.storage.set_setting("update_failed", "1")
     if not check_renderer(webview.renderer):
         if gui == "edgechromium":
             raise RuntimeError("请安装 Microsoft Edge WebView2 Runtime 和 .NET Framework 4.8 后重试")

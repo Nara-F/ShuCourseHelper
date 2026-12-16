@@ -5,11 +5,11 @@ import re
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
+from .portal_failover import (
+    COURSE_PATH as _COURSE_SELECTION_PATH, JS_OBSERVE_PRIMARY, ORIGINS, SHU_PORTAL_URL,
+    SHU_XK_PATH_KEYWORD, Round2Failover,
+)
 from .schedule_parser import SCHEDULE_SEGMENT_PATTERN, WEEKDAY_MAP
-
-SHU_PORTAL_URL = "https://jwxt.shu.edu.cn/"
-SHU_XK_PATH_KEYWORD = "zzxkyzb_cxZzxkYzbIndex.html"
-_COURSE_SELECTION_PATH = f"/jwglxt/xsxk/{SHU_XK_PATH_KEYWORD}"
 
 
 def restorable_portal_url(portal_url: str, page_url: str) -> str | None:
@@ -70,7 +70,7 @@ JS_CHECK_STATUS = r"""
   const xnmEl = document.getElementById('xkxnm');
   const xqmEl = document.getElementById('xkxqm');
   const xkkzEl = document.getElementById('xkkz_id');
-  const isXkPage = Boolean(xnmEl && xqmEl && xkkzEl && xnmEl.value && xqmEl.value);
+  const isXkPage = Boolean(xnmEl && xqmEl && xkkzEl && xnmEl.value && xqmEl.value && xkkzEl.value);
   const gnmkdm = new URLSearchParams(location.search).get('gnmkdm')
     || (document.getElementById('gnmkdmKey') && document.getElementById('gnmkdmKey').value)
     || 'N253512';
@@ -188,8 +188,13 @@ JS_SCAN_VISIBLE_PAGE = r"""
 class ShuPortalBridge:
     """Execute same-origin requests in the embedded SHU view."""
 
-    def __init__(self, portal: Any) -> None:
+    def __init__(self, portal: Any, *, failover: Round2Failover | None = None) -> None:
         self.portal = portal
+        self.failover = failover
+
+    @property
+    def backup_generation(self) -> int:
+        return self.failover.generation if self.failover else 0
 
     def _eval_json(self, js_code: str) -> dict[str, Any]:
         raw = self.portal.evaluate_js(js_code)
@@ -202,13 +207,25 @@ class ShuPortalBridge:
         return {}
 
     def _run_async_job(
-        self, async_body_js: str, timeout_sec: float = 30.0, *, request_timeout_sec: float = 0
+        self,
+        async_body_js: str,
+        timeout_sec: float = 30.0,
+        *,
+        request_timeout_sec: float = 0,
+        _strict_ids: bool = False,
+        read_only: bool = False,
+        expected_generation: int | None = None,
     ) -> dict[str, Any]:
-        result = self.portal.evaluate_async_js(
-            f"""
+        route = self.failover
+        enabled = bool(route and route.enabled())
+        script = f"""
+            const onPrimary = {json.dumps(enabled)} && location.origin === {json.dumps(ORIGINS[0])}
+              && location.pathname === {json.dumps(_COURSE_SELECTION_PATH)};
+            {JS_OBSERVE_PRIMARY}
             const requestTimeout = {round(request_timeout_sec * 1000)};
             let fallbackTimer;
             let requestSignal;
+            const unavailableNow = () => (primaryFailure || (onPrimary && requestSignal?.aborted)) && !protectedResponse;
             try {{
               if (requestTimeout) {{
                 if (typeof AbortSignal.timeout === 'function') {{
@@ -220,20 +237,28 @@ class ShuPortalBridge:
                 }}
               }}
               const data = await (async function() {{
+                const strictIds = {json.dumps(_strict_ids)};
+                if (strictIds && (location.origin !== {json.dumps(ORIGINS[1])} ||
+                    location.pathname !== {json.dumps(_COURSE_SELECTION_PATH)} ||
+                    !document.getElementById('xkkz_id')?.value)) throw Error('备链选课页面已变化');
                 {async_body_js}
               }})();
-              return {{ ok: true, data }};
+              return {{ ok: true, data, primaryFailure: unavailableNow() }};
             }} catch (error) {{
               const message = requestSignal?.aborted
                 ? '教务查询超时，请稍后重试'
                 : error?.message || String(error);
-              return {{ ok: false, error: message }};
+              return {{ ok: false, error: message, primaryFailure: unavailableNow() }};
             }} finally {{
               if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
             }}
-            """,
-            timeout_sec,
-        )
+            """
+        if enabled and route:
+            result = route.dispatch(
+                self.portal, script, timeout_sec, read_only=read_only, expected_generation=expected_generation,
+            )
+        else:
+            result = self.portal.evaluate_async_js(script, timeout_sec)
         if not isinstance(result, dict) or not result.get("ok"):
             message = result.get("error") if isinstance(result, dict) else None
             raise RuntimeError(message or "WebView 异步执行失败")
@@ -278,7 +303,7 @@ class ShuPortalBridge:
           xnm: xnm,
           xqm: xqm
         }});
-        const resp = await fetch(url, {{
+        const resp = await portalFetch(url, {{
           method: 'POST',
           credentials: 'same-origin',
           signal: requestSignal,
@@ -291,6 +316,7 @@ class ShuPortalBridge:
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const html = await resp.text();
         if (html.indexOf('formlist') < 0) {{
+          observeResponse(resp, html);
           throw new Error('返回不含人数明细表（可能登录已超时，请重新登录教务）');
         }}
 
@@ -338,7 +364,7 @@ class ShuPortalBridge:
           fetched_at: new Date().toISOString()
         }};
         """
-        return self._run_async_job(body_js, timeout_sec=9.0, request_timeout_sec=7.0)
+        return self._run_async_job(body_js, timeout_sec=9.0, request_timeout_sec=7.0, read_only=True)
 
     def search_courses(
         self,
@@ -350,6 +376,7 @@ class ShuPortalBridge:
         exact_course: str = "",
         timeout_sec: float = 20.0,
         request_timeout_sec: float = 14.0,
+        _strict_ids: bool = False,
     ) -> dict[str, Any]:
         """Search live courses and fetch matching teaching classes in the WebView."""
         body_js = f"""
@@ -400,7 +427,7 @@ class ShuPortalBridge:
         }}
 
         async function queryJson(endpoint, params, label) {{
-          const res = await fetch('/jwglxt/xsxk/' + endpoint + '?gnmkdm=' + encodeURIComponent(gnmkdm), {{
+          const res = await portalFetch('/jwglxt/xsxk/' + endpoint + '?gnmkdm=' + encodeURIComponent(gnmkdm), {{
             method: 'POST',
             credentials: 'same-origin',
             signal: requestSignal,
@@ -410,6 +437,7 @@ class ShuPortalBridge:
             }},
             body: params.toString()
           }});
+          if (strictIds && res.redirected) throw Error('备链查询发生重定向');
           if (!res.ok) {{
             if (res.status === 429 || res.status === 401 || res.status === 403) {{
               stopReason = res.status === 429
@@ -535,6 +563,9 @@ class ShuPortalBridge:
           for (let j = 0; j < jxbList.length; j++) {{
             const d = jxbList[j];
             const classId = String(d?.jxb_id ?? '').trim();
+            if (strictIds && (!classId || (d.kch_id && String(d.kch_id) !== cm.kch_id))) {{
+              throw Error('备链教学班信息异常');
+            }}
             if (!classId) continue;
             const m = metaByJxb.get(classId) || {{}};
             const schedule = cleanHtml(d.sksj) || cleanHtml(m.sksj);
@@ -554,7 +585,7 @@ class ShuPortalBridge:
             const courseName = cm.kcmc || d.kcmc || m.kcmc || '';
             classes.push({{
               jxb_id: classId,
-              do_jxb_id: d.do_jxb_id || d.jxb_id || m.jxb_id || '',
+              do_jxb_id: d.do_jxb_id || (strictIds ? '' : d.jxb_id || m.jxb_id || ''),
               kch_id: cm.kch_id,
               kcmc: courseName,
               jxbmc: m.jxbmc || d.jxbmc || (courseName ? courseName + '-' + (j + 1) : classId),
@@ -589,13 +620,13 @@ class ShuPortalBridge:
         let nextStart = 0;
 
         // Read-only requests can overlap without starting them in a burst.
-        while (ci < limit && courses.length < maxCourses && !stopReason && !requestSignal.aborted) {{
+        while (ci < limit && courses.length < maxCourses && !stopReason && !requestSignal.aborted && !primaryFailure && !protectedResponse) {{
           const count = Math.min(3, limit - ci, maxCourses - courses.length);
           const pending = [];
           for (let j = 0; j < count; j++) {{
             const wait = nextStart - performance.now();
             if (wait > 0) await new Promise(resolve => setTimeout(resolve, Math.ceil(wait)));
-            if (stopReason || requestSignal.aborted) break;
+            if (stopReason || requestSignal.aborted || primaryFailure || protectedResponse) break;
             nextStart = performance.now() + 200;
             const {{ course }} = courseEntries[ci++];
             pending.push(loadClasses(course).catch(error => ({{
@@ -634,6 +665,7 @@ class ShuPortalBridge:
             body_js,
             timeout_sec=max(1.5, float(timeout_sec)),
             request_timeout_sec=max(1.0, float(request_timeout_sec)),
+            _strict_ids=_strict_ids, read_only=True,
         )
 
     def fetch_selected_courses(
@@ -641,6 +673,7 @@ class ShuPortalBridge:
         *,
         timeout_sec: float = 20.0,
         request_timeout_sec: float = 14.0,
+        _strict_ids: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch live currently selected courses directly from SHU ChoosedDisplay API."""
         body_js = r"""
@@ -664,7 +697,7 @@ class ShuPortalBridge:
           xkly: val('xkly')
         });
 
-        const resp = await fetch('/jwglxt/xsxk/zzxkyzb_cxZzxkYzbChoosedDisplay.html?gnmkdm=' + encodeURIComponent(gnmkdm), {
+        const resp = await portalFetch('/jwglxt/xsxk/zzxkyzb_cxZzxkYzbChoosedDisplay.html?gnmkdm=' + encodeURIComponent(gnmkdm), {
           method: 'POST',
           credentials: 'same-origin',
           cache: 'no-store',
@@ -677,6 +710,8 @@ class ShuPortalBridge:
         });
         if (!resp.ok) throw new Error('已选课表查询失败 HTTP ' + resp.status);
         const rawText = (await resp.text()).trim();
+        if (rawText.startsWith('<')) observeResponse(resp, rawText);
+        if (strictIds && resp.redirected) throw Error('备链查询发生重定向');
         if ((resp.redirected && /login|newsso|cas|auth/i.test(resp.url || ''))
             || /统一身份认证|id=["']loginForm["']|newsso\.shu\.edu\.cn/i.test(rawText)) {
           throw new Error('教务登录状态已失效，请返回教务页确认');
@@ -723,7 +758,7 @@ class ShuPortalBridge:
           const domRef = (domRow && domRow.querySelector) ? ((domRow.querySelector('.jxbrs') || {}).textContent || '') : '';
           return {
             jxb_id,
-            do_jxb_id: m.do_jxb_id || jxb_id,
+            do_jxb_id: m.do_jxb_id || (strictIds ? '' : jxb_id),
             kch_id: m.t_kch_id || m.kch_id || '',
             kcmc: m.kcmc || '',
             jxbmc: m.jxbmc || m.kcmc || '',
@@ -756,7 +791,10 @@ class ShuPortalBridge:
             body_js,
             timeout_sec=max(1.5, float(timeout_sec)),
             request_timeout_sec=max(1.0, float(request_timeout_sec)),
+            _strict_ids=_strict_ids, read_only=True,
         )
+        if _strict_ids and not isinstance(res.get("selected"), list):
+            raise RuntimeError("无法确认备链已选课表")
         return list(res.get("selected") or [])
 
     def fetch_course_classes_by_code(
@@ -805,7 +843,7 @@ class ShuPortalBridge:
           txbsfrl: val('txbsfrl') || '0'
         }});
 
-        const resp = await fetch('/jwglxt/xsxk/zzxkyzb_tuikBcZzxkYzb.html?gnmkdm=' + encodeURIComponent(gnmkdm), {{
+        const resp = await portalFetch('/jwglxt/xsxk/zzxkyzb_tuikBcZzxkYzb.html?gnmkdm=' + encodeURIComponent(gnmkdm), {{
           method: 'POST',
           credentials: 'same-origin',
           headers: {{
@@ -874,7 +912,7 @@ class ShuPortalBridge:
           jcxx_id: ''
         }});
 
-        const resp = await fetch('/jwglxt/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html?gnmkdm=' + encodeURIComponent(gnmkdm), {{
+        const resp = await portalFetch('/jwglxt/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html?gnmkdm=' + encodeURIComponent(gnmkdm), {{
           method: 'POST',
           credentials: 'same-origin',
           headers: {{
@@ -906,7 +944,7 @@ class ShuPortalBridge:
         body_js = r"""
         const t0 = Date.now();
         const url = location.pathname + (location.search || '');
-        const resp = await fetch(url || '/jwglxt/', {
+        const resp = await portalFetch(url || '/jwglxt/', {
           method: 'HEAD',
           credentials: 'same-origin',
           cache: 'no-store',
@@ -927,7 +965,7 @@ class ShuPortalBridge:
           url: resp.url || ''
         };
         """
-        return self._run_async_job(body_js, timeout_sec=6.0, request_timeout_sec=4.5)
+        return self._run_async_job(body_js, timeout_sec=6.0, request_timeout_sec=4.5, read_only=True)
 
     def execute_round2_grab_wave(
         self,
@@ -939,6 +977,7 @@ class ShuPortalBridge:
         max_concurrency: int = 2,
         wave_budget_ms: int = 0,
         straggler_grace_ms: int = 800,
+        expected_generation: int | None = None,
     ) -> dict[str, Any]:
         """
         Execute one high-performance, low-risk Round 2 grab wave inside the WebView.
@@ -1107,6 +1146,7 @@ class ShuPortalBridge:
 
         function recordSettledOutcome(out) {{
           if (out && !out.skipped_wave_halt && !out.skipped_waiting_drop) {{
+            if (primaryFailure) waveHaltReason = waveHaltReason || 'primaryFailure';
             if (out.risk_blocked) waveHaltReason = waveHaltReason || 'risk_blocked';
             else if (out.auth_expired) waveHaltReason = waveHaltReason || 'auth_expired';
             else if (out.rate_limited) waveHaltReason = waveHaltReason || 'rate_limited';
@@ -1151,11 +1191,15 @@ class ShuPortalBridge:
             const dateHdr = resp.headers && resp.headers.get ? (resp.headers.get('Date') || '') : '';
             if (dateHdr) latestServerDate = dateHdr;
             const rawText = (await resp.text()).trim();
+            observeResponse(resp, rawText);
             return {{ resp, rawText, elapsedMs: Math.round(performance.now() - t0) }};
           }} catch (err) {{
             const elapsedMs = Math.round(performance.now() - t0);
             const stragglerCut = Boolean(entry && entry.stragglerCut);
             const timedOut = Boolean(stragglerCut || (controller && controller.signal.aborted) || err?.name === 'AbortError' || err?.name === 'TimeoutError');
+            if (onPrimary && !stragglerCut && (timedOut || ['TypeError', 'NetworkError'].includes(err?.name))) {{
+              primaryFailure = true;
+            }}
             return {{ error: err, timedOut, stragglerCut, elapsedMs }};
           }} finally {{
             if (timer !== undefined) clearTimeout(timer);
@@ -1565,4 +1609,4 @@ class ShuPortalBridge:
           clearStragglerTimer();
         }}
         """
-        return self._run_async_job(body_js, timeout_sec=outer_timeout_sec)
+        return self._run_async_job(body_js, timeout_sec=outer_timeout_sec, expected_generation=expected_generation)

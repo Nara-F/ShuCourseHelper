@@ -60,12 +60,12 @@
 已有安装包时，在安装包所在目录运行下列命令，文件名按实际版本和架构替换。
 
 ```bash
-sudo apt install ./shucoursehelper_1.4.0-1_amd64.deb
+sudo apt install ./shucoursehelper_1.4.1-1_amd64.deb
 ```
 
 ### Arch Linux
 
-已有安装包时运行 `sudo pacman -U ./shucoursehelper-1.4.0-1-x86_64.pkg.tar.zst`。也可以在源码仓库根目录直接构建并安装。请用普通用户运行 `makepkg`，它会调用 pacman 安装依赖。
+已有安装包时运行 `sudo pacman -U ./shucoursehelper-1.4.1-1-x86_64.pkg.tar.zst`。也可以在源码仓库根目录直接构建并安装。请用普通用户运行 `makepkg`，它会调用 pacman 安装依赖。
 
 ```bash
 sudo pacman -S --needed base-devel
@@ -76,7 +76,7 @@ PKGBUILD 使用当前仓库的源码和 [Arch Extra 中的 python-pywebview](htt
 
 ### Windows
 
-需要 .NET Framework 4.8 和 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/)。解压整个 `ShuCourseHelper-1.4.0-windows-x64.zip`，保留 `_internal` 目录，双击 `ShuCourseHelper.exe` 启动。使用 ZIP 版无需安装 Python。
+需要 .NET Framework 4.8 和 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/)。解压整个 `ShuCourseHelper-1.4.1-windows-x64.zip`，保留 `_internal` 目录，双击 `ShuCourseHelper.exe` 启动。使用 ZIP 版无需安装 Python。
 
 ### 数据位置
 

@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from .portal_failover import (
     COURSE_PATH as _COURSE_SELECTION_PATH, JS_OBSERVE_PRIMARY, ORIGINS, SHU_PORTAL_URL,
-    SHU_XK_PATH_KEYWORD, Round2Failover,
+    SHU_XK_PATH_KEYWORD, PortalAuthError, PortalSwitchError, Round2Failover,
 )
 from .schedule_parser import SCHEDULE_SEGMENT_PATTERN, WEEKDAY_MAP
 
@@ -214,11 +214,39 @@ class ShuPortalBridge:
         request_timeout_sec: float = 0,
         _strict_ids: bool = False,
         read_only: bool = False,
+        clock_probe: bool = False,
+        selected_query: bool = False,
         expected_generation: int | None = None,
     ) -> dict[str, Any]:
         route = self.failover
         enabled = bool(route and route.enabled())
-        script = f"""
+        script = self._job_script(async_body_js, enabled and not clock_probe, request_timeout_sec, _strict_ids)
+        if enabled and route:
+            result = route.dispatch(
+                self.portal, script, timeout_sec, read_only=read_only, expected_generation=expected_generation,
+                confirm_primary=self._confirm_primary, selected_query=selected_query,
+            )
+        else:
+            result = self.portal.evaluate_async_js(script, timeout_sec)
+        if not isinstance(result, dict) or not result.get("ok"):
+            message = result.get("error") if isinstance(result, dict) else None
+            if isinstance(result, dict) and result.get("authExpired"):
+                raise PortalAuthError("教务登录已失效，请进入教务重新登录并打开本研一体化选课")
+            raise RuntimeError(message or "WebView 异步执行失败")
+        data = result.get("data")
+        return data if isinstance(data, dict) else {"result": data}
+
+    def _confirm_primary(self, timeout: float) -> object:
+        # Same-origin read only. Bypass dispatch so this check cannot recurse.
+        script = self._job_script(
+            "if (!onPrimary) throw Error('主站页面已变化');" + self._selected_body(),
+            True, timeout - 0.3, False,
+        )
+        return self.portal.evaluate_async_js(script, timeout)
+
+    @staticmethod
+    def _job_script(async_body_js: str, enabled: bool, request_timeout_sec: float, _strict_ids: bool) -> str:
+        return f"""
             const onPrimary = {json.dumps(enabled)} && location.origin === {json.dumps(ORIGINS[0])}
               && location.pathname === {json.dumps(_COURSE_SELECTION_PATH)};
             {JS_OBSERVE_PRIMARY}
@@ -243,27 +271,17 @@ class ShuPortalBridge:
                     !document.getElementById('xkkz_id')?.value)) throw Error('备链选课页面已变化');
                 {async_body_js}
               }})();
-              return {{ ok: true, data, primaryFailure: unavailableNow() }};
+              return {{ ok: true, data, onPrimary, primaryFailure: primaryFailure && !protectedResponse }};
             }} catch (error) {{
               const message = requestSignal?.aborted
                 ? '教务查询超时，请稍后重试'
                 : error?.message || String(error);
-              return {{ ok: false, error: message, primaryFailure: unavailableNow() }};
+              return {{ ok: false, error: message, authExpired: Boolean(error?.authExpired),
+                       primaryFailure: !error?.authExpired && unavailableNow() }};
             }} finally {{
               if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
             }}
             """
-        if enabled and route:
-            result = route.dispatch(
-                self.portal, script, timeout_sec, read_only=read_only, expected_generation=expected_generation,
-            )
-        else:
-            result = self.portal.evaluate_async_js(script, timeout_sec)
-        if not isinstance(result, dict) or not result.get("ok"):
-            message = result.get("error") if isinstance(result, dict) else None
-            raise RuntimeError(message or "WebView 异步执行失败")
-        data = result.get("data")
-        return data if isinstance(data, dict) else {"result": data}
 
     def get_status(self) -> dict[str, Any]:
         try:
@@ -440,9 +458,10 @@ class ShuPortalBridge:
           if (strictIds && res.redirected) throw Error('备链查询发生重定向');
           if (!res.ok) {{
             if (res.status === 429 || res.status === 401 || res.status === 403) {{
-              stopReason = res.status === 429
-                ? '教务请求过于频繁，请稍后再试'
+              stopReason = res.status === 429 ? '教务请求过于频繁，请稍后再试'
+                : res.status === 403 ? '教务拒绝请求（HTTP 403），请检查教务页面'
                 : '教务登录状态已失效，请返回教务页确认';
+              if (res.status === 401) throw Object.assign(new Error(stopReason), {{authExpired: true}});
               throw new Error(stopReason);
             }}
             throw new Error(label + '失败（HTTP ' + res.status + '）');
@@ -451,7 +470,10 @@ class ShuPortalBridge:
             return await res.json();
           }} catch (error) {{
             if (requestSignal.aborted) throw error;
-            if (res.redirected) stopReason = '教务登录状态已失效，请返回教务页确认';
+            if (res.redirected && /login|newsso|cas|auth/i.test(res.url || '')) {{
+              stopReason = '教务登录状态已失效，请返回教务页确认';
+              throw Object.assign(new Error(stopReason), {{authExpired: true}});
+            }}
             throw new Error(stopReason || label + '返回了无法识别的数据，请检查教务登录状态', {{ cause: error }});
           }}
         }}
@@ -676,7 +698,21 @@ class ShuPortalBridge:
         _strict_ids: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch live currently selected courses directly from SHU ChoosedDisplay API."""
-        body_js = r"""
+        body_js = self._selected_body()
+        res = self._run_async_job(
+            body_js,
+            timeout_sec=max(1.5, float(timeout_sec)),
+            request_timeout_sec=max(1.0, float(request_timeout_sec)),
+            _strict_ids=_strict_ids, read_only=True, selected_query=True,
+        )
+        if _strict_ids and not isinstance(res.get("selected"), list):
+            raise RuntimeError("无法确认备链已选课表")
+        return list(res.get("selected") or [])
+
+    @staticmethod
+    def _selected_body(*, probe: bool = False) -> str:
+        return "const sessionProbe = " + json.dumps(probe) + ";" + r"""
+        const startedAt = Date.now();
         const val = (id) => ((document.getElementById(id) || {}).value || '');
         const xnm = val('xkxnm');
         const xqm = val('xkxqm');
@@ -708,14 +744,16 @@ class ShuPortalBridge:
           },
           body: params.toString()
         });
+        if (resp.status === 401) throw Object.assign(new Error('教务登录已失效'), {authExpired: true});
         if (!resp.ok) throw new Error('已选课表查询失败 HTTP ' + resp.status);
         const rawText = (await resp.text()).trim();
         if (rawText.startsWith('<')) observeResponse(resp, rawText);
         if (strictIds && resp.redirected) throw Error('备链查询发生重定向');
         if ((resp.redirected && /login|newsso|cas|auth/i.test(resp.url || ''))
             || /统一身份认证|id=["']loginForm["']|newsso\.shu\.edu\.cn/i.test(rawText)) {
-          throw new Error('教务登录状态已失效，请返回教务页确认');
+          throw Object.assign(new Error('教务登录状态已失效，请返回教务页确认'), {authExpired: true});
         }
+        if (sessionProbe && resp.redirected) throw Error('已选课表查询被重定向，请检查教务页面');
         let data;
         try {
           data = JSON.parse(rawText);
@@ -723,8 +761,20 @@ class ShuPortalBridge:
           throw new Error('已选课表返回非 JSON 数据（教务可能高并发拥堵或登录失效）');
         }
         if (!Array.isArray(data)) {
+          if (sessionProbe) throw Error('已选课表格式异常，无法确认会话');
           const detail = data && typeof data === 'object' ? (data.msg || data.message || data.error || '') : '';
           throw new Error(detail ? ('已选课表接口返回异常：' + detail) : '已选课表返回格式异常（非数组），拒绝按空课表处理');
+        }
+
+        if (sessionProbe) {
+          const end = Date.now();
+          const date = resp.headers?.get?.('Date') || '';
+          const server = Date.parse(date);
+          return {
+            ok: true, status: resp.status, rtt_ms: Math.max(0, end - startedAt),
+            server_date: date, hidden: Boolean(document.hidden),
+            offset_ms: Number.isFinite(server) ? server - Math.round((startedAt + end) / 2) : null
+          };
         }
 
         const cleanHtml = (s) => String(s || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').trim();
@@ -787,15 +837,6 @@ class ShuPortalBridge:
         });
         return { selected };
         """
-        res = self._run_async_job(
-            body_js,
-            timeout_sec=max(1.5, float(timeout_sec)),
-            request_timeout_sec=max(1.0, float(request_timeout_sec)),
-            _strict_ids=_strict_ids, read_only=True,
-        )
-        if _strict_ids and not isinstance(res.get("selected"), list):
-            raise RuntimeError("无法确认备链已选课表")
-        return list(res.get("selected") or [])
 
     def fetch_course_classes_by_code(
         self,
@@ -940,32 +981,18 @@ class ShuPortalBridge:
         return self._run_async_job(body_js, timeout_sec=20.0)
 
     def probe_portal_clock(self) -> dict[str, Any]:
-        """Lightweight same-origin probe to keep session alive and read server Date header."""
-        body_js = r"""
-        const t0 = Date.now();
-        const url = location.pathname + (location.search || '');
-        const resp = await portalFetch(url || '/jwglxt/', {
-          method: 'HEAD',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          signal: requestSignal
-        });
-        const t1 = Date.now();
-        const dateHeader = resp.headers && resp.headers.get ? (resp.headers.get('Date') || '') : '';
-        const serverMs = dateHeader ? Date.parse(dateHeader) : NaN;
-        const localMidMs = Math.round((t0 + t1) / 2);
-        const offsetMs = Number.isFinite(serverMs) ? (serverMs - localMidMs) : null;
-        return {
-          ok: resp.ok,
-          status: resp.status,
-          rtt_ms: Math.max(0, t1 - t0),
-          server_date: dateHeader,
-          offset_ms: offsetMs,
-          redirected: Boolean(resp.redirected),
-          url: resp.url || ''
-        };
-        """
-        return self._run_async_job(body_js, timeout_sec=6.0, request_timeout_sec=4.5, read_only=True)
+        """Validate the session with one authenticated read, without returning the roster."""
+        try:
+            return self._run_async_job(
+                self._selected_body(probe=True), timeout_sec=6.0, request_timeout_sec=4.5,
+                read_only=True, clock_probe=True,
+            )
+        except PortalAuthError as exc:
+            return {"ok": False, "auth_expired": True, "error": str(exc)}
+        except PortalSwitchError:
+            raise
+        except (RuntimeError, TimeoutError) as exc:
+            return {"ok": False, "error": str(exc)}
 
     def execute_round2_grab_wave(
         self,

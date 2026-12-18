@@ -65,3 +65,33 @@ def test_unsupported_platform(monkeypatch):
     monkeypatch.setattr(app, "sys", SimpleNamespace(platform="unsupported"))
     with pytest.raises(RuntimeError, match="暂不支持"):
         app._select_gui()
+
+
+def test_webview2_old_navigation_cannot_redirect_current_page(monkeypatch):
+    import importlib.util
+
+    for name in ("System", "System.Windows", "System.Windows.Forms", "System.Threading.Tasks",
+                 "Microsoft.Web.WebView2.WinForms"):
+        monkeypatch.setitem(sys.modules, name, Mock())
+    spec = importlib.util.spec_from_file_location(
+        "shucoursehelper.windows_portal", app.APP_DIR / "windows_portal.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    pane = object.__new__(module.WindowsPortalPane)
+    pane._status = SimpleNamespace(Text="")
+    pane._handle_page_failure = Mock(return_value=False)
+    pane._save_entry_url = Mock()
+    core = SimpleNamespace(Source="https://jwxt.shu.edu.cn/")
+    for n in (1, 2):
+        pane._on_loading(core, SimpleNamespace(Uri=core.Source, NavigationId=n))
+    pane._on_loaded(core, SimpleNamespace(NavigationId=1, IsSuccess=False,
+                                         WebErrorStatus="Timeout", HttpStatusCode=0))
+    pane._handle_page_failure.assert_not_called()
+    assert pane._navigation_id == 2
+    pane._on_process_failed(core, SimpleNamespace(ProcessFailedKind="RenderProcessExited"))
+    assert "渲染进程已退出" in pane._status.Text
+    pane._on_loaded(core, SimpleNamespace(NavigationId=2, IsSuccess=True,
+                                         WebErrorStatus="Unknown", HttpStatusCode=200))
+    assert pane._navigation_id is None and not pane._process_error
+    pane._save_entry_url.assert_called_once_with(core.Source)

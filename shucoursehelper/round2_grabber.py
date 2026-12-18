@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .models import CourseClass
-from .portal_failover import PortalSwitchError
+from .portal_failover import GrabRecovery, PortalAuthError, PortalSwitchError, grab_recovery
 from .schedule_parser import parse_schedule, slots_conflict
 
 _CONGESTION_BACKOFFS_S = (0.45, 0.80, 1.25, 1.80, 2.50)
@@ -473,6 +473,7 @@ class Round2GrabEngine:
             del events[: len(events) - _MAX_EVENTS]
 
     def _run_worker(self, task: _GrabTask, targets: list[CourseClass], has_initial_plan: bool) -> None:
+        recovery_token = None
         try:
             bridge = self._get_bridge()
             if not bridge:
@@ -494,6 +495,23 @@ class Round2GrabEngine:
                 base_concurrency = int(self._state["max_concurrency"] or _DEFAULT_MAX_CONCURRENCY)
 
             fire_at = target_epoch - (advance_ms / 1000.0)
+
+            def notify_switch(waiting: bool) -> None:
+                with self._lock:
+                    if not self._owns_state_locked(task):
+                        return
+                    self._state["waiting_for_backup"] = waiting
+                    if waiting:
+                        self._append_event_locked(
+                            phase="reconcile", level="warn", name="等待备链", kch_id="", ok=False,
+                            msg="主站不可用，已暂停提交。正在等待备链，如需登录请进入教务打开本研一体化选课。",
+                        )
+
+            recovery = GrabRecovery(
+                time.monotonic() + max(0, fire_at - time.time()) + max_duration_sec,
+                task.cancel_event, notify_switch,
+            )
+            recovery_token = grab_recovery.set(recovery)
             prewarm_lead_s = 12.0
             last_keepalive_mono = time.monotonic()
             keepalive_interval_s = random.uniform(42.0, 48.0)
@@ -508,7 +526,7 @@ class Round2GrabEngine:
                 if not self._can_submit(task):
                     break
                 now_mono = time.monotonic()
-                if now_mono - last_keepalive_mono >= keepalive_interval_s:
+                if remaining_to_prewarm > 6 and now_mono - last_keepalive_mono >= keepalive_interval_s:
                     last_keepalive_mono = now_mono
                     keepalive_interval_s = random.uniform(42.0, 48.0)
                     self._probe_clock_keepalive(task, bridge)
@@ -541,6 +559,7 @@ class Round2GrabEngine:
             # Stage 3: High-performance, high-availability wave execution
             run_start_mono = time.monotonic()
             deadline_mono = run_start_mono + max_duration_sec
+            recovery.deadline = deadline_mono
             with self._lock:
                 if not self._owns_state_locked(task) or task.cancel_event.is_set():
                     self._finish_cancelled(task)
@@ -570,10 +589,17 @@ class Round2GrabEngine:
 
             grab_elapsed_ms = int(round((time.monotonic() - run_start_mono) * 1000))
 
+            # Final verification has its own short timeout, independent of
+            # any unused retry budget.
+            grab_recovery.reset(recovery_token)
+            recovery_token = None
             # Stage 5: Authoritative ground-truth verification & local state sync
             self._verify_and_finalize(task, bridge, run_start_mono, grab_elapsed_ms)
 
         except Exception as exc:
+            if task.cancel_event.is_set():
+                self._finish_cancelled(task)
+                return
             with self._lock:
                 if self._owns_state_locked(task):
                     self._state["status"] = "failed"
@@ -588,6 +614,8 @@ class Round2GrabEngine:
                         msg=f"抢课引擎异常中止：{exc}",
                     )
         finally:
+            if recovery_token is not None:
+                grab_recovery.reset(recovery_token)
             task.finished_event.set()
             with self._lock:
                 if self._active_task is task:
@@ -601,27 +629,30 @@ class Round2GrabEngine:
             return
         try:
             res = probe_fn()
-            if isinstance(res, dict):
-                offset = res.get("offset_ms")
-                with self._lock:
-                    if not self._owns_state_locked(task) or task.cancel_event.is_set():
-                        return
-                    if offset is not None:
-                        self._state["server_offset_ms"] = int(offset)
-                    if res.get("ok"):
-                        self._append_event_locked(
-                            phase="keepalive",
-                            level="info",
-                            name="会话保活",
-                            kch_id="",
-                            ok=True,
-                            msg=f"教务连接正常（RTT {res.get('rtt_ms', 0)}ms）",
-                            elapsed_ms=int(res.get("rtt_ms") or 0),
-                        )
         except PortalSwitchError:
             raise
         except Exception:
-            pass
+            res = {"ok": False, "error": "教务窗口未响应，暂时无法核实会话"}
+        if not isinstance(res, dict):
+            return
+        with self._lock:
+            if not self._owns_state_locked(task) or task.cancel_event.is_set():
+                return
+            ok = bool(res.get("ok"))
+            if ok:
+                self._state["auth_warning"] = False
+                self._state["server_offset_ms"] = res.get("offset_ms")
+                visibility = "后台" if res.get("hidden") else "前台"
+                msg = f"{visibility}已选课表查询成功，会话有效"
+            else:
+                if res.get("auth_expired"):
+                    self._state["auth_warning"] = True
+                msg = res.get("error") or "无法确认教务会话，请检查教务页"
+            self._state["keepalive_warning"] = "" if ok else msg
+            self._append_event_locked(
+                phase="keepalive", level="info" if ok else "warn", name="会话保活",
+                kch_id="", ok=ok, msg=msg, elapsed_ms=int(res.get("rtt_ms") or 0),
+            )
 
     def _prewarm(
         self,
@@ -672,6 +703,8 @@ class Round2GrabEngine:
                 with self._lock:
                     if not self._owns_state_locked(task) or task.cancel_event.is_set():
                         return
+                    self._state["auth_warning"] = False
+                    self._state["keepalive_warning"] = ""
                     self._apply_plan_locked(plan)
                     self._append_event_locked(
                         phase="prewarm",
@@ -681,7 +714,7 @@ class Round2GrabEngine:
                         ok=True,
                         msg=f"待退 {len(plan['to_drop'])} 门 · 待选 {len(plan['to_enroll'])} 门 · 保留 {len(plan['keep'])} 门",
                     )
-            except PortalSwitchError:
+            except (PortalSwitchError, PortalAuthError):
                 raise
             except Exception as exc:
                 with self._lock:
@@ -705,6 +738,10 @@ class Round2GrabEngine:
                 if not has_initial_plan and self._state["plan"] is None:
                     fallback_plan = build_round2_grab_plan(targets, [], drop_unmatched=drop_unmatched)
                     self._apply_plan_locked(fallback_plan)
+
+        with self._lock:
+            if self._state["auth_warning"]:
+                raise PortalAuthError("此前登录已失效，预热未能重新确认会话，已停止提交")
 
         # 2. Pre-resolve fresh do_jxb_id / xkkz_id strictly within remaining prewarm_deadline
         with self._lock:
@@ -777,7 +814,7 @@ class Round2GrabEngine:
                             if fresh.get("xxkbj"):
                                 e["xxkbj"] = str(fresh["xxkbj"])
                             resolved_count += 1
-            except PortalSwitchError:
+            except (PortalSwitchError, PortalAuthError):
                 raise
             except Exception:
                 continue
@@ -969,6 +1006,18 @@ class Round2GrabEngine:
                 )
             except PortalSwitchError:
                 raise
+            except TimeoutError:
+                # The native WebView may still be processing the wave. Never
+                # resend a batch solely because its JS callback was late.
+                with self._lock:
+                    self._state["timeout_count"] += 1
+                    self._append_event_locked(
+                        phase="wave", level="warn", name="WebView 响应超时",
+                        kch_id="", ok=False, wave=wave_num,
+                        msg="未收到教务窗口执行结果，保留当前页面并核对已选课表。",
+                    )
+                self._reconcile_with_live_selected(task, bridge, wave_num, deadline_mono)
+                break
             except Exception as exc:
                 with self._lock:
                     if not self._owns_state_locked(task):
@@ -1379,6 +1428,11 @@ class Round2GrabEngine:
             if circuit_break or not still_work:
                 break
 
+            confirmed = wave_res.get("confirmed_selected")
+            if isinstance(confirmed, list):
+                self._reconcile_with_live_selected(task, bridge, wave_num, deadline_mono, confirmed)
+                waves_since_reconcile = 0
+
             # Refresh stale do_jxb_id within remaining deadline
             if refresh_kch_needed and self._can_submit(task):
                 self._refresh_stale_enroll_ids(task, bridge, refresh_kch_needed, last_refresh_by_kch, deadline_mono)
@@ -1387,7 +1441,7 @@ class Round2GrabEngine:
             waves_since_reconcile += 1
             if (
                 need_reconcile or (has_timed_out_pending and (any_non_congestion or waves_since_reconcile >= 4))
-            ) and self._can_submit(task):
+            ) and confirmed is None and self._can_submit(task):
                 waves_since_reconcile = 0
                 self._reconcile_with_live_selected(task, bridge, wave_num, deadline_mono)
 
@@ -1463,12 +1517,13 @@ class Round2GrabEngine:
         bridge: Any,
         wave_num: int,
         deadline_mono: float,
+        confirmed: list[dict[str, Any]] | None = None,
     ) -> None:
         rem_s = deadline_mono - time.monotonic()
         if rem_s < 0.8 or not self._can_submit(task):
             return
         try:
-            live_selected = _call_with_optional_kwargs(
+            live_selected = confirmed if confirmed is not None else _call_with_optional_kwargs(
                 bridge.fetch_selected_courses,
                 timeout_sec=min(5.0, rem_s),
                 request_timeout_sec=min(3.8, max(0.6, rem_s - 0.2)),
@@ -1814,5 +1869,5 @@ class Round2GrabEngine:
                 name="定时抢课",
                 kch_id="",
                 ok=False,
-                msg="抢课任务已在开抢前取消。",
+                msg="抢课任务已取消，请核对已选课表。",
             )

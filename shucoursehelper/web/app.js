@@ -299,9 +299,12 @@
     const gst = appState.grabStatus;
     if (grabStatusEl && grabBtn) {
       if (isGrabActiveStatus(gst)) {
-        if (gst.status === 'armed') {
+        if (gst.waiting_for_backup && gst.status !== 'cancelling') {
+          grabStatusEl.textContent = '已暂停提交 · 等待备链就绪';
+          grabBtn.textContent = '查看抢课进度';
+        } else if (gst.status === 'armed') {
           const liveRem = Math.max(0, grabPollSnapshotMs - (Date.now() - grabPollAtMono));
-          grabStatusEl.textContent = `待命中 · 距开抢 ${formatCountdownMs(liveRem)}`;
+          grabStatusEl.textContent = gst.keepalive_warning || `待命中 · 距开抢 ${formatCountdownMs(liveRem)}`;
           grabBtn.textContent = '查看倒计时';
         } else if (gst.status === 'prewarming') {
           grabStatusEl.textContent = '开抢前预热中…';
@@ -405,6 +408,9 @@
         pill.className = 'status-pill ready';
         const termStr = [st.xkxnmc, st.xkxqmc ? st.xkxqmc + '学期' : '', st.xklcmc].filter(Boolean).join(' ');
         txt.textContent = termStr ? `已就绪 · ${termStr}` : '教务选课页已就绪';
+      } else if (st.error && /WebView2|教务界面响应超时|教务页面请求超时/.test(st.error)) {
+        pill.className = 'status-pill warn';
+        txt.textContent = st.error;
       } else if (st.connected && /^https?:\/\/(?:jwxt|byxk)\.shu\.edu\.cn(?:\/|$)/i.test(st.url)) {
         pill.className = 'status-pill warn';
         txt.textContent = '请进入教务选课页';
@@ -3134,8 +3140,17 @@
     let subline = `目标方案 #${st.arrangement_rank || '-'} · 预定时间 ${st.target_time || '立即'}`;
     let rightHtml = '';
 
-    if (st.status === 'armed') {
-      bannerCls = 'state-armed';
+    if (st.waiting_for_backup && st.status !== 'cancelling') {
+      bannerCls = 'state-outage';
+      headline = '主站不可用 · 正在等待备链';
+      subline = '已暂停提交。如需登录，请进入教务并打开「本研一体化选课」。';
+      if (footerHint) footerHint.textContent = '备链就绪后将核对账号、轮次、已选课表和教学班标识';
+    } else if (st.status === 'armed') {
+      bannerCls = st.keepalive_warning ? 'state-outage' : 'state-armed';
+      if (st.keepalive_warning) {
+        headline = st.auth_warning ? '请重新登录教务' : '暂时无法确认教务会话';
+        subline = st.keepalive_warning;
+      }
       const rem = Math.max(0, grabPollSnapshotMs - (Date.now() - grabPollAtMono));
       rightHtml = `<div id="grab-live-countdown" class="grab-countdown">${formatCountdownMs(rem)}</div>`;
       if (footerHint) footerHint.textContent = '等待期间自动保持会话活跃，到点前 12 秒自动预热刷新教学班标识';

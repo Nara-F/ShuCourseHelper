@@ -63,6 +63,9 @@ class WindowsPortalPane(PortalPane):
         window.Controls.Add(self._panel)
         self._panel.BringToFront()
         self._initializing = False
+        self._navigation_id = None
+        self._process_error = ""
+        self._process_exited = False
 
     def show(self) -> None:
         def reveal() -> None:
@@ -108,6 +111,7 @@ class WindowsPortalPane(PortalPane):
         core.Settings.IsPasswordAutosaveEnabled = False
         core.Settings.IsGeneralAutofillEnabled = False
         core.NewWindowRequested += self._on_new_window
+        core.ProcessFailed += self._on_process_failed
         core.NavigationStarting += self._on_loading
         core.NavigationCompleted += self._on_loaded
         core.HistoryChanged += self._on_history_changed
@@ -137,11 +141,33 @@ class WindowsPortalPane(PortalPane):
         self._back.Enabled = core.CanGoBack
         self._forward.Enabled = core.CanGoForward
 
+    def _on_process_failed(self, _core, args) -> None:
+        kind = str(args.ProcessFailedKind)
+        # Subframe and GPU failures do not imply that the top document died.
+        message = {
+            "BrowserProcessExited": "WebView2 浏览器进程已退出，请重启应用",
+            "RenderProcessExited": "WebView2 渲染进程已退出，请重新加载教务",
+            "RenderProcessUnresponsive": "WebView2 渲染进程暂时无响应",
+        }.get(kind)
+        if message:
+            self._process_exited = kind != "RenderProcessUnresponsive"
+            self._process_error = message
+            self._status.Text = message
+
     def _on_loading(self, _core, args) -> None:
+        self._navigation_id = args.NavigationId
         self._loading_url = args.Uri
         self._status.Text = "正在加载教务…"
 
     def _on_loaded(self, core, args) -> None:
+        # A cancelled navigation can complete after the next one starts.
+        # Its error must not redirect the new WebView2 document to BYXK.
+        if args.NavigationId != self._navigation_id:
+            return
+        self._navigation_id = None
+        if args.IsSuccess:
+            self._process_exited = False
+            self._process_error = ""
         network_error = str(args.WebErrorStatus) in {
             "Timeout", "ConnectionAborted", "ConnectionReset", "Disconnected",
             "CannotConnect", "HostNameNotResolved", "ServerUnreachable",
@@ -163,6 +189,10 @@ class WindowsPortalPane(PortalPane):
 
     def _evaluate(self, expression: str, timeout_sec: float) -> object:
         self._check_script_thread()
+        if self._navigation_id is not None:
+            raise RuntimeError("WebView2 教务页正在跳转，等待加载完成")
+        if self._process_exited:
+            raise RuntimeError(self._process_error)
         # ExecuteScriptAsync returns an unresolved Promise as {}. Use WebView2's
         # in-process protocol API to await the actual result without polling.
         params = json.dumps({"expression": expression, "awaitPromise": True, "returnByValue": True})
@@ -170,7 +200,12 @@ class WindowsPortalPane(PortalPane):
 
         def finish(task) -> None:
             try:
-                result.set_result(task.Result)
+                reply = task.Result
+                if self._process_error and not self._process_exited:
+                    self._process_error = ""
+                    if self._navigation_id is None:
+                        self._status.Text = ""
+                result.set_result(reply)
             except Exception as exc:
                 result.set_exception(exc)
 
@@ -182,7 +217,7 @@ class WindowsPortalPane(PortalPane):
         try:
             reply = json.loads(result.result(timeout=timeout_sec))
         except FutureTimeout:
-            raise TimeoutError(f"教务页面请求超时（>{timeout_sec:g}s）") from None
+            raise TimeoutError(self._process_error or f"WebView2 脚本响应超时（>{timeout_sec:g}s）") from None
         if error := reply.get("exceptionDetails"):
             message = error.get("exception", {}).get("description") or error.get("text")
             raise RuntimeError(message or "教务脚本执行失败")

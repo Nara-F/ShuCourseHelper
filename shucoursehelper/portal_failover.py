@@ -6,6 +6,8 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -29,8 +31,24 @@ def primary_entry(url: str) -> bool:
     )
 
 
+class PortalAuthError(RuntimeError):
+    """The authenticated endpoint explicitly requested a new login."""
+
+
 class PortalSwitchError(RuntimeError):
     """A task may not carry on using the old page's enrollment identifiers."""
+
+
+@dataclass
+class GrabRecovery:
+    deadline: float
+    cancelled: threading.Event
+    notify: Callable[[bool], None]
+
+
+# Only the worker may spend its task budget on SSO. Concurrent UI queries
+# and ordinary manual operations retain their own request timeouts.
+grab_recovery: ContextVar[GrabRecovery | None] = ContextVar("grab_recovery", default=None)
 
 
 # A bare course URL can render an empty shell. Let SHU construct its own
@@ -83,10 +101,23 @@ class Round2Failover:
         # Navigation destroys the JS context. Don't switch under an in-flight wave.
         self.lock = threading.RLock()
         self.generation = 0
+        self._last_generation = 0
+        self._primary_context: list[str] | None = None
         self._backup_context: str | None = None
+
+    def _restore_primary(self) -> None:
+        if not self.generation:
+            return
+        current = json.loads(self.pane.evaluate_js(_PRIMARY_CONTEXT) or "null")
+        if not current or not all(current[:3]) or current != self._primary_context:
+            raise PortalSwitchError("主站账号、学期或轮次已变化，请重新核对课表")
+        self.generation = 0
+        self._backup_context = None
+        self._primary_context = None
 
     def dispatch(
         self, portal: Any, script: str, timeout: float, *, read_only: bool, expected_generation: int | None,
+        confirm_primary: Callable[[float], object], selected_query: bool,
     ) -> Any:
         deadline = time.monotonic() + timeout
         with self.lock:
@@ -97,15 +128,14 @@ class Round2Failover:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise PortalSwitchError("等待教务请求超时，未提交操作")
-            try:
-                result = portal.evaluate_async_js(script, remaining)
-            except TimeoutError:
-                # A native WebView timeout has no response record. Check that
-                # the main document still exists before attempting recovery.
-                if self.generation or not self.pane.evaluate_js(_PRIMARY_CONTEXT):
-                    raise
-                result = {"primaryFailure": True}
-                deadline = time.monotonic() + min(6, timeout)
+            # A native script timeout says nothing about the HTTP response.
+            # Keep the page alive so the engine can reconcile uncertain writes.
+            result = portal.evaluate_async_js(script, remaining)
+            if (self.generation and selected_query and isinstance(result, dict)
+                    and result.get("onPrimary") and result.get("ok") and not result.get("primaryFailure")):
+                # A fresh main-site roster after manual navigation supersedes
+                # stale BYXK state. Old waves still fail the generation guard.
+                self._restore_primary()
             if not isinstance(result, dict) or not result.get("primaryFailure"):
                 return result
             data = result.get("data") or {}
@@ -115,11 +145,38 @@ class Round2Failover:
                 if any(row.get(k) for row in outcomes for k in protected):
                     return result
 
-            # The clock probe can consume nearly its whole budget on a dead
-            # main site. Give SSO its own bounded recovery window for reads.
-            if read_only:
-                deadline = max(deadline, time.monotonic() + min(6, timeout))
-            self.switch(deadline - time.monotonic())
+            # An overloaded endpoint or expired search budget does not establish
+            # an outage. Confirm independently before destroying the live page.
+            recovery = grab_recovery.get()
+            budget = min(4.0, recovery.deadline - time.monotonic()) if recovery else 4.0
+            if budget < 1 or (recovery and recovery.cancelled.is_set()):
+                return result
+            check = confirm_primary(budget)
+            if not isinstance(check, dict) or not check.get("primaryFailure"):
+                if isinstance(check, dict) and check.get("ok") and check.get("onPrimary"):
+                    if selected_query:
+                        self._restore_primary()
+                        return check
+                    if isinstance(data, dict) and "enroll_results" in data:
+                        data["confirmed_selected"] = check["data"]["selected"]
+                elif not read_only:
+                    raise PortalSwitchError("主站请求异常，无法核对提交结果，已保留当前页面，请检查登录和课表")
+                return result
+
+            deadline = max(deadline, time.monotonic() + min(6, timeout))
+            if recovery:
+                recovery.notify(True)
+            try:
+                self.switch(deadline - time.monotonic())
+            finally:
+                if recovery:
+                    recovery.notify(False)
+            if recovery:
+                if recovery.cancelled.is_set() or time.monotonic() >= recovery.deadline:
+                    raise PortalSwitchError("备链等待已取消或超时，请核对课表")
+                # SSO may have outlived the original request. A read can be
+                # replayed once, but a write must go through reconciliation.
+                deadline = min(recovery.deadline, time.monotonic() + timeout)
             # A batch may have partially succeeded. Reconcile it in the engine.
             if not read_only:
                 if isinstance(data, dict) and "enroll_results" in data:
@@ -142,12 +199,28 @@ class Round2Failover:
             previous = json.loads(self.pane.evaluate_js(_PRIMARY_CONTEXT) or "null")
             if not previous or not all(previous[:3]):
                 raise PortalSwitchError("主站选课页已变化，请重新进入二轮选课")
-            deadline = time.monotonic() + min(timeout, 12.0)
+            recovery = grab_recovery.get()
+            deadline = recovery.deadline if recovery else time.monotonic() + min(timeout, 12.0)
+            if recovery and time.monotonic() >= deadline:
+                raise PortalSwitchError("任务时间已用尽，请核对课表")
+            if recovery and (not previous[4] or recovery.cancelled.is_set()):
+                raise PortalSwitchError("抢课已取消或无法确认主站账号，请核对课表")
             self._backup_context = None
-            self.generation += 1
+            self._primary_context = previous
+            self._last_generation += 1
+            self.generation = self._last_generation
             self.pane.open_backup()
+            interval = 0.15
             while time.monotonic() < deadline:
-                time.sleep(0.15)
+                if recovery:
+                    delay = min(interval, max(0, deadline - time.monotonic()))
+                    if recovery.cancelled.wait(delay):
+                        raise PortalSwitchError("已取消备链等待，请核对课表")
+                    if time.monotonic() >= deadline:
+                        break
+                    interval = min(1.0, interval * 1.4)
+                else:
+                    time.sleep(interval)
                 try:
                     snapshot = self.pane.evaluate_js(_BACKUP_STEP)
                     current = json.loads(snapshot or "null")

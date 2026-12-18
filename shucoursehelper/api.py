@@ -1314,10 +1314,8 @@ class HelperAPI:
         self.storage.mark_enrolled_jxb_ids(enrolled_ids, round_mode="round2")
         synced_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         self.storage.set_setting("round2_selected_synced_at", synced_at)
-        try:
-            self.reload_portal()
-        except Exception:
-            pass
+        # The verified list is current. Reloading here destroys the live JS
+        # context just as a subsequent preview can start using it.
 
     # -------------------------
     # Internal Enrichment
